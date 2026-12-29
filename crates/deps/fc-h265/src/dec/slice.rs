@@ -958,6 +958,20 @@ pub struct RefPicSet {
     pub lt_foll: Vec<i32>,
 }
 
+impl RefPicSet {
+    /// Retained heap bytes backing all five RPS POC vectors.
+    #[must_use]
+    pub fn byte_footprint(&self) -> Option<usize> {
+        self.st_curr_before
+            .capacity()
+            .checked_add(self.st_curr_after.capacity())?
+            .checked_add(self.st_foll.capacity())?
+            .checked_add(self.lt_curr.capacity())?
+            .checked_add(self.lt_foll.capacity())?
+            .checked_mul(size_of::<i32>())
+    }
+}
+
 /// Derives the five RPS POC sets (§8.3.2, equations 8-5..8-12) and updates
 /// reference markings inside `dpb`.
 ///
@@ -1073,6 +1087,86 @@ impl RefPicLists {
     }
 }
 
+fn build_single_ref_list(
+    first_st: &[i32],
+    second_st: &[i32],
+    lt_curr: &[i32],
+    target_len: usize,
+    mods: Option<&[u8]>,
+    dpb: &Dpb,
+    is_l1: bool,
+) -> DecodeResult<Vec<RefPicListEntry>> {
+    let rps_curr_count = first_st
+        .len()
+        .saturating_add(second_st.len())
+        .saturating_add(lt_curr.len());
+    let mod_len = mods.map_or(0, <[u8]>::len);
+    let min_len = target_len.max(mod_len);
+    let temp_cap = min_len
+        .div_ceil(rps_curr_count)
+        .checked_mul(rps_curr_count)
+        .ok_or(DecodeError::Overflow(if is_l1 {
+            "RefPicListTemp1 capacity overflow"
+        } else {
+            "RefPicListTemp0 capacity overflow"
+        }))?;
+    let mut temp = Vec::new();
+    temp.try_reserve_exact(temp_cap).map_err(|_| {
+        DecodeError::Allocation(if is_l1 {
+            "RefPicListTemp1"
+        } else {
+            "RefPicListTemp0"
+        })
+    })?;
+    let lookup = |poc: i32, is_lt: bool| -> DecodeResult<RefPicListEntry> {
+        let (pic, status) = dpb
+            .find_by_poc(poc)
+            .ok_or(DecodeError::Invalid("missing reference picture in DPB"))?;
+        Ok(RefPicListEntry {
+            poc,
+            is_long_term: is_lt || status == RefStatus::LongTerm,
+            pic,
+        })
+    };
+    while temp.len() < min_len {
+        let before = temp.len();
+        for &poc in first_st {
+            temp.push(lookup(poc, false)?);
+        }
+        for &poc in second_st {
+            temp.push(lookup(poc, false)?);
+        }
+        for &poc in lt_curr {
+            temp.push(lookup(poc, true)?);
+        }
+        if temp.len() == before {
+            return Err(DecodeError::Invalid(if is_l1 {
+                "empty RefPicListTemp1 expansion"
+            } else {
+                "empty RefPicListTemp0 expansion"
+            }));
+        }
+    }
+    let mut out = Vec::new();
+    out.try_reserve_exact(target_len)
+        .map_err(|_| DecodeError::Allocation(if is_l1 { "RefPicList1" } else { "RefPicList0" }))?;
+    if let Some(mod_indices) = mods {
+        for &entry_idx in mod_indices {
+            let entry = temp
+                .get(usize::from(entry_idx))
+                .ok_or(DecodeError::Invalid(if is_l1 {
+                    "ref_pic_list_mod_l1 index"
+                } else {
+                    "ref_pic_list_mod_l0 index"
+                }))?;
+            out.push(entry.clone());
+        }
+    } else {
+        out.extend(temp.into_iter().take(target_len));
+    }
+    Ok(out)
+}
+
 /// Builds `RefPicList0` and `RefPicList1` (§8.3.4) from `rps` and `dpb`.
 ///
 /// # Errors
@@ -1087,8 +1181,6 @@ pub fn build_ref_pic_lists(
     if sh.slice_type == SliceType::I {
         return Ok(RefPicLists::default());
     }
-    let mut temp_l0 = Vec::new();
-    let mut temp_l1 = Vec::new();
     let num_curr = count_num_poc_total_curr(sh);
     let rps_curr_count = rps
         .st_curr_before
@@ -1100,84 +1192,30 @@ pub fn build_ref_pic_lists(
             "inter slice with empty or inconsistent Curr RPS",
         ));
     }
-
-    let lookup = |poc: i32, is_lt: bool| -> DecodeResult<RefPicListEntry> {
-        let (pic, status) = dpb
-            .find_by_poc(poc)
-            .ok_or(DecodeError::Invalid("missing reference picture in DPB"))?;
-        Ok(RefPicListEntry {
-            poc,
-            is_long_term: is_lt || status == RefStatus::LongTerm,
-            pic,
-        })
-    };
-
-    // Build initial RefPicListTemp0 = [StCurrBefore, StCurrAfter, LtCurr] repeated.
-    let target_l0 = usize::from(sh.num_ref_idx_l0_active);
-    let mod_l0_len = sh.ref_pic_list_mod_l0.as_ref().map_or(0, Vec::len);
-    let min_l0 = target_l0.max(mod_l0_len);
-    while temp_l0.len() < min_l0 {
-        let before = temp_l0.len();
-        for &poc in &rps.st_curr_before {
-            temp_l0.push(lookup(poc, false)?);
-        }
-        for &poc in &rps.st_curr_after {
-            temp_l0.push(lookup(poc, false)?);
-        }
-        for &poc in &rps.lt_curr {
-            temp_l0.push(lookup(poc, true)?);
-        }
-        if temp_l0.len() == before {
-            return Err(DecodeError::Invalid("empty RefPicListTemp0 expansion"));
-        }
-    }
-    let mut l0 = Vec::with_capacity(target_l0);
-    if let Some(mods) = &sh.ref_pic_list_mod_l0 {
-        for &entry_idx in mods {
-            let entry = temp_l0
-                .get(usize::from(entry_idx))
-                .ok_or(DecodeError::Invalid("ref_pic_list_mod_l0 index"))?;
-            l0.push(entry.clone());
-        }
+    // RefPicListTemp0 = [StCurrBefore, StCurrAfter, LtCurr] repeated.
+    let l0 = build_single_ref_list(
+        &rps.st_curr_before,
+        &rps.st_curr_after,
+        &rps.lt_curr,
+        usize::from(sh.num_ref_idx_l0_active),
+        sh.ref_pic_list_mod_l0.as_deref(),
+        dpb,
+        false,
+    )?;
+    // RefPicListTemp1 = [StCurrAfter, StCurrBefore, LtCurr] repeated.
+    let l1 = if sh.slice_type == SliceType::B {
+        build_single_ref_list(
+            &rps.st_curr_after,
+            &rps.st_curr_before,
+            &rps.lt_curr,
+            usize::from(sh.num_ref_idx_l1_active),
+            sh.ref_pic_list_mod_l1.as_deref(),
+            dpb,
+            true,
+        )?
     } else {
-        for entry in temp_l0.into_iter().take(target_l0) {
-            l0.push(entry);
-        }
-    }
-
-    let mut l1 = Vec::new();
-    if sh.slice_type == SliceType::B {
-        let target_l1 = usize::from(sh.num_ref_idx_l1_active);
-        let mod_l1_len = sh.ref_pic_list_mod_l1.as_ref().map_or(0, Vec::len);
-        let min_l1 = target_l1.max(mod_l1_len);
-        while temp_l1.len() < min_l1 {
-            let before = temp_l1.len();
-            for &poc in &rps.st_curr_after {
-                temp_l1.push(lookup(poc, false)?);
-            }
-            for &poc in &rps.st_curr_before {
-                temp_l1.push(lookup(poc, false)?);
-            }
-            for &poc in &rps.lt_curr {
-                temp_l1.push(lookup(poc, true)?);
-            }
-            if temp_l1.len() == before {
-                return Err(DecodeError::Invalid("empty RefPicListTemp1 expansion"));
-            }
-        }
-        if let Some(mods) = &sh.ref_pic_list_mod_l1 {
-            for &entry_idx in mods {
-                let entry = temp_l1
-                    .get(usize::from(entry_idx))
-                    .ok_or(DecodeError::Invalid("ref_pic_list_mod_l1 index"))?;
-                l1.push(entry.clone());
-            }
-        } else {
-            for entry in temp_l1.into_iter().take(target_l1) {
-                l1.push(entry);
-            }
-        }
-    }
+        Vec::new()
+    };
     Ok(RefPicLists { l0, l1 })
 }
 

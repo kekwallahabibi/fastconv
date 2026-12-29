@@ -122,8 +122,6 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.heifer-hevc-enc]
 opt-level = 3
-[profile.release-mobile.package.rusty_h265]
-opt-level = 3
 [profile.release-mobile.package.fc-vp9]
 opt-level = 3
 [profile.release-mobile.package.fc-opus]
