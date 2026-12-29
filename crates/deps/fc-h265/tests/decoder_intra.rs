@@ -393,7 +393,7 @@ fn i_slice_matrix_matches_reference_sha256_bit_exactly() -> DecodeResult<()> {
 }
 
 #[test]
-fn hostile_truncation_budget_and_inter_rejection() {
+fn hostile_truncation_and_budget_rejection() {
     let basic = include_bytes!("fixtures/fc_h265_i8_64x64_basic.h265");
     let mut dec = Decoder::new();
     assert!(
@@ -417,11 +417,4 @@ fn hostile_truncation_budget_and_inter_rejection() {
         Err(DecodeError::MemoryLimitExceeded)
     ));
     assert!(!tight.has_unfinished_picture());
-
-    let ipb = include_bytes!("fixtures/libx265_ipb_128x96.bin");
-    let mut inter_dec = Decoder::new();
-    assert!(matches!(
-        inter_dec.push_annexb(ipb, Some(0)),
-        Err(DecodeError::Unsupported(_))
-    ));
 }

@@ -16,9 +16,12 @@ use std::fmt;
 
 pub mod cabac;
 pub mod ctu;
+pub mod deblock;
 pub mod dpb;
+pub mod inter;
 pub mod intra;
 pub mod residual;
+pub mod sao;
 pub mod slice;
 pub mod tables;
 pub mod transform;

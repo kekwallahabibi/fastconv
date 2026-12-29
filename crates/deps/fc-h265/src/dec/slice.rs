@@ -800,7 +800,7 @@ fn parse_pred_weight_table(
         } else {
             (-512, 511)
         },
-        chroma_half,
+        chroma_half: if high_prec { chroma_half } else { 128 },
     };
 
     let num_lists = if sh.slice_type == SliceType::B { 2 } else { 1 };
@@ -862,10 +862,13 @@ fn parse_pred_weight_list(
                     return Err(DecodeError::Invalid("delta_chroma_offset out of range"));
                 }
                 let weight = s.chroma_default + dw;
-                let scaled_delta = i64::from(delta_off) * (1_i64 << s.chroma_off_shift);
+                // Per §7.4.7.3 eq. (7-55): for non-high-precision offsets, predict
+                // and clamp in the 8-bit domain (half=128, [-128, 127]) BEFORE
+                // shifting up by (BitDepthC - 8).
                 let predicted = (i64::from(s.chroma_half) * i64::from(weight)) >> s.chroma_denom;
-                let offset = (i64::from(s.chroma_half) + scaled_delta - predicted)
+                let base_offset = (i64::from(s.chroma_half) + i64::from(delta_off) - predicted)
                     .clamp(i64::from(-s.chroma_half), i64::from(s.chroma_half - 1));
+                let offset = base_offset * (1_i64 << s.chroma_off_shift);
                 t.chroma_weight[list][i][j] = weight;
                 t.chroma_offset[list][i][j] = i32::try_from(offset)
                     .map_err(|_| DecodeError::Overflow("chroma_offset overflow"))?;
@@ -1299,6 +1302,11 @@ impl TileGrid {
 }
 
 fn tile_grid_dims(sps: &Sps, pps: &Pps) -> DecodeResult<(usize, usize, usize, usize, usize)> {
+    if pps.tiles_enabled && pps.entropy_coding_sync_enabled {
+        return Err(DecodeError::Invalid(
+            "tiles_enabled and entropy_coding_sync_enabled cannot both be set",
+        ));
+    }
     let pic_w = usize::try_from(sps.pic_width_in_ctbs)
         .map_err(|_| DecodeError::Overflow("pic_width_in_ctbs"))?;
     let pic_h = usize::try_from(sps.pic_height_in_ctbs)
@@ -1415,8 +1423,13 @@ pub const fn ceil_log2(value: u32) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::derive_tile_boundaries;
+    use super::{
+        PredWeightTable, WeightScale, derive_tile_boundaries, parse_pred_weight_list,
+        tile_grid_dims,
+    };
+    use crate::bits::BitReader;
     use crate::dec::DecodeError;
+    use crate::ps::{Pps, Sps};
 
     #[test]
     fn uniform_tile_boundaries_reject_product_overflow() {
@@ -1424,5 +1437,49 @@ mod tests {
             derive_tile_boundaries(usize::MAX, 2, true, &[]).err(),
             Some(DecodeError::Overflow("tile boundary product"))
         );
+    }
+
+    #[test]
+    fn non_high_precision_chroma_offset_clamps_before_shift() -> crate::dec::DecodeResult<()> {
+        // Packed bits: luma_flag[0]=0, chroma_flag[0]=1, then Cb dw=0 (se=1),
+        // Cb delta=+128 (codeNum=255 -> 00000000 100000000), Cr dw=0 (se=1), Cr delta=0 (se=1).
+        let bits: &[u8] = &[0b0110_0000, 0b0001_0000, 0b0000_1100];
+        let mut r = BitReader::new(bits);
+        let scale = WeightScale {
+            has_chroma: true,
+            chroma_denom: 0,
+            luma_default: 1,
+            chroma_default: 1,
+            luma_off_shift: 2,
+            chroma_off_shift: 2,
+            luma_off_bounds: (-128, 127),
+            chroma_delta_bounds: (-512, 511),
+            chroma_half: 128,
+        };
+        let mut table = PredWeightTable::default();
+        parse_pred_weight_list(&mut r, &scale, &mut table, 0, 1)?;
+        assert_eq!(table.chroma_offset[0][0][0], 508);
+        assert_eq!(table.chroma_offset[0][0][1], 0);
+        Ok(())
+    }
+
+    #[test]
+    fn rejects_tiles_and_wpp_enabled_together() {
+        let sps = Sps {
+            pic_width_in_ctbs: 4,
+            pic_height_in_ctbs: 4,
+            ..Sps::default()
+        };
+        let pps = Pps {
+            tiles_enabled: true,
+            entropy_coding_sync_enabled: true,
+            num_tile_columns: 2,
+            num_tile_rows: 1,
+            ..Pps::default()
+        };
+        assert!(matches!(
+            tile_grid_dims(&sps, &pps),
+            Err(DecodeError::Invalid(_))
+        ));
     }
 }

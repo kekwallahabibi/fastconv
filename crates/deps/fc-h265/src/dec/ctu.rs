@@ -1,26 +1,32 @@
 //! HEVC coding-quadtree / coding-unit / transform-tree / PCM decoding and the
 //! top-level [`Decoder`] state machine (ITU-T H.265 §7.3.8.2–§7.3.8.10).
 //!
-//! PR 2/4 handles I-slices completely (including `PART_2Nx2N`/`PART_NxN`,
-//! `I_PCM`, `transquant_bypass`, `transform_skip`, `cu_qp_delta`, `signhide`,
-//! multi-slice segments, tiles and WPP row substreams with entry-point offsets,
-//! 8-bit Main and 10-bit Main 10). Inter slices (P/B), deblocking, and SAO land
-//! in PR 3/4.
+//! Supports I, P, and B slices (`PART_2Nx2N`/`2NxN`/`Nx2N`/`NxN`/AMP), `I_PCM`,
+//! `transquant_bypass`, `transform_skip`, `cu_qp_delta`, `signhide`, merge/AMVP/
+//! TMVP, weighted prediction, in-loop deblocking, SAO, multi-slice segments
+//! (including dependent slices), tiles, WPP row substreams, 8-bit Main and
+//! 10-bit Main 10.
 
 use crate::dec::cabac::{CabacContexts, CabacDecoder};
+use crate::dec::deblock::apply_deblock_picture;
 use crate::dec::dpb::{
     BlockPredMode, DBF_DECODED, DBF_HORIZ_PU_EDGE, DBF_HORIZ_TU_EDGE, DBF_MODE_VALID,
-    DBF_NO_LOOP_FILTER, DBF_NON_ZERO_LUMA, DBF_VERT_PU_EDGE, DBF_VERT_TU_EDGE, Dpb, Frame, Picture,
-    PictureKind,
+    DBF_NO_LOOP_FILTER, DBF_NON_ZERO_LUMA, DBF_VERT_PU_EDGE, DBF_VERT_TU_EDGE, Dpb, Frame, Mv,
+    MvField, Picture, PictureKind,
+};
+use crate::dec::inter::{
+    PartMode, PuCtx, decode_inter_part_mode, decode_mvd, derive_amvp_mv, derive_merge_candidate,
+    mc_predict_pu,
 };
 use crate::dec::intra::{
     IntraRefCtx, MODE_DC, derive_chroma_intra_mode, derive_luma_mpm_list, predict_intra_block,
     resolve_luma_intra_mode,
 };
 use crate::dec::residual::{ResidualCtx, decode_residual_coding};
+use crate::dec::sao::{SliceFilterMeta, apply_sao_picture, parse_sao_ctb};
 use crate::dec::slice::{
-    NalHeader, NalUnitType, SliceHeader, SliceType, TileGrid, apply_rps, derive_poc,
-    parse_slice_header, peek_slice_pps_id,
+    NalHeader, NalUnitType, RefPicLists, RefPicSet, SliceHeader, SliceType, TileGrid, apply_rps,
+    build_ref_pic_lists, derive_poc, parse_slice_header, peek_slice_pps_id,
 };
 use crate::dec::tables::ctx;
 use crate::dec::transform::{TransformCtx, derive_qp_chroma_prime, derive_qpy, reconstruct_tb};
@@ -43,7 +49,16 @@ struct PendingPic {
     prev_header: SliceHeader,
     /// Per-4×4 CTQ split depth used by `split_cu_flag` context derivation.
     cu_depth: Vec<u8>,
-    /// Current independent slice address (for intra neighbor availability).
+    /// Per-4×4 `cu_skip_flag` used by inter `cu_skip_flag` context derivation.
+    skip_grid: Vec<bool>,
+    /// Resolved RPS for the current picture (reused when subsequent
+    /// independent slices rebuild L0/L1 lists).
+    rps: RefPicSet,
+    /// Active L0/L1 reference picture lists for the current slice segment.
+    ref_lists: RefPicLists,
+    /// Per-independent-slice loop-filter parameters for picture-end deblock/SAO.
+    slice_filters: Vec<SliceFilterMeta>,
+    /// Current independent slice address (for intra/inter neighbor checks).
     curr_slice_id: u32,
     /// Next expected tile-scan CTB address for slice-segment contiguity.
     next_ctb_ts: usize,
@@ -282,10 +297,12 @@ impl Decoder {
             sh.poc = poc;
             // Apply signaled RPS before accounting budget so unreferenced
             // drained pictures are released before admitting the new picture.
-            let _ = apply_rps(&sh, &active_sps, &mut self.dpb);
+            let rps = apply_rps(&sh, &active_sps, &mut self.dpb);
+            let ref_lists = build_ref_pic_lists(&sh, &rps, &self.dpb)?;
 
-            // Charge tile grid + cu_depth + estimated picture footprint against
-            // the shared DPB budget BEFORE allocating the picture (R-MEM-01).
+            // Charge tile grid + cu_depth + skip_grid + estimated picture
+            // footprint against the shared DPB budget BEFORE allocating the
+            // picture (R-MEM-01).
             let depth_len = active_sps
                 .width
                 .div_ceil(4)
@@ -295,6 +312,18 @@ impl Decoder {
                 .map_err(|_| DecodeError::Overflow("cu_depth grid overflow"))?;
             let width = usize::try_from(active_sps.width)
                 .map_err(|_| DecodeError::Overflow("sps width"))?;
+            let sao_scratch_bytes = if active_sps.sao_enabled {
+                width
+                    .checked_mul(3)
+                    .and_then(|v| v.checked_mul(size_of::<u16>()))
+                    .ok_or(DecodeError::Overflow("SAO row buffer overflow"))?
+            } else {
+                0
+            };
+            let side_bytes = depth_bytes
+                .checked_mul(2)
+                .and_then(|v| v.checked_add(sao_scratch_bytes))
+                .ok_or(DecodeError::Overflow("CU side grid overflow"))?;
             let height = usize::try_from(active_sps.height)
                 .map_err(|_| DecodeError::Overflow("sps height"))?;
             let ctb_size = usize::try_from(active_sps.ctb_size)
@@ -309,7 +338,7 @@ impl Decoder {
             let tile_grid = TileGrid::from_params_budgeted(&active_sps, &pic_pps, remaining)?;
             let after_tile = remaining
                 .checked_sub(tile_grid.byte_footprint())
-                .and_then(|v| v.checked_sub(depth_bytes))
+                .and_then(|v| v.checked_sub(side_bytes))
                 .ok_or(DecodeError::MemoryLimitExceeded)?;
             if est_pic > after_tile {
                 return Err(DecodeError::MemoryLimitExceeded);
@@ -333,6 +362,12 @@ impl Decoder {
                 .try_reserve_exact(depth_bytes)
                 .map_err(|_| DecodeError::Allocation("cu_depth grid"))?;
             cu_depth.resize(depth_bytes, 0);
+            let mut skip_grid = Vec::new();
+            skip_grid
+                .try_reserve_exact(depth_bytes)
+                .map_err(|_| DecodeError::Allocation("skip_grid"))?;
+            skip_grid.resize(depth_bytes, false);
+            let slice_filters = vec![SliceFilterMeta::from_header(&sh)];
 
             self.pending = Some(PendingPic {
                 pic,
@@ -341,6 +376,10 @@ impl Decoder {
                 tile_grid,
                 prev_header: sh.clone(),
                 cu_depth,
+                skip_grid,
+                rps,
+                ref_lists,
+                slice_filters,
                 curr_slice_id: sh.slice_segment_address,
                 next_ctb_ts: 0,
                 pending_tid0: (next_low, next_high),
@@ -376,8 +415,13 @@ impl Decoder {
                 validate_slice_supported(&sh)?;
                 sh.poc = pending.prev_header.poc;
                 if !sh.dependent_slice_segment {
+                    pending.ref_lists = build_ref_pic_lists(&sh, &pending.rps, &self.dpb)?;
                     pending.curr_slice_id = sh.slice_segment_address;
                     pending.prev_header = sh.clone();
+                    pending
+                        .slice_filters
+                        .push(SliceFilterMeta::from_header(&sh));
+                    pending.wpp_ctx = None;
                 }
                 self.decode_slice_body(raw_payload, rbsp, &sh)
             })();
@@ -388,8 +432,23 @@ impl Decoder {
         }
 
         if self.pending.as_ref().is_some_and(|p| p.complete)
-            && let Some(finished) = self.pending.take()
+            && let Some(mut finished) = self.pending.take()
         {
+            finished
+                .slice_filters
+                .sort_unstable_by_key(|m| m.slice_addr);
+            apply_deblock_picture(
+                &mut finished.pic,
+                &finished.sps,
+                &finished.pps,
+                &finished.slice_filters,
+            );
+            apply_sao_picture(
+                &mut finished.pic,
+                &finished.sps,
+                &finished.pps,
+                &finished.slice_filters,
+            )?;
             let tid = usize::from(finished.sps.max_sub_layers_minus1);
             let ordering = finished.sps.ordering[tid];
             let is_ref = !finished.prev_header.nal_unit_type.is_non_ref();
@@ -529,14 +588,32 @@ impl Decoder {
             let ctb_y = ctb_row * ctb_size;
             slice_state.tile_id = tile_id;
 
+            if sh.slice_sao_luma || sh.slice_sao_chroma {
+                parse_sao_ctb(
+                    &mut cabac,
+                    &mut ctxs,
+                    &pending.sps,
+                    sh,
+                    &mut pending.pic,
+                    &pending.tile_grid,
+                    ctb_col,
+                    ctb_row,
+                    pending.curr_slice_id,
+                    tile_id,
+                )?;
+            }
+
             decode_coding_quadtree(
                 &mut cabac,
                 &mut ctxs,
                 &pending.sps,
                 &pending.pps,
+                sh,
+                &pending.ref_lists,
                 &self.default_scaling,
                 &mut pending.pic,
                 &mut pending.cu_depth,
+                &mut pending.skip_grid,
                 &mut slice_state,
                 ctb_x,
                 ctb_y,
@@ -637,18 +714,26 @@ impl Decoder {
 }
 
 fn validate_slice_supported(sh: &SliceHeader) -> DecodeResult<()> {
-    if sh.slice_type != SliceType::I {
-        return Err(DecodeError::Unsupported("inter slices land in PR 3/4"));
-    }
-    if sh.slice_sao_luma || sh.slice_sao_chroma {
-        return Err(DecodeError::Unsupported("SAO lands in PR 3/4"));
-    }
     if sh.cu_chroma_qp_offset_enabled {
         return Err(DecodeError::Unsupported(
             "CU chroma QP offsets are not supported",
         ));
     }
     Ok(())
+}
+
+impl SliceFilterMeta {
+    const fn from_header(sh: &SliceHeader) -> Self {
+        Self {
+            slice_addr: sh.slice_segment_address,
+            deblocking_disabled: sh.deblocking_filter_disabled,
+            beta_offset_div2: sh.beta_offset_div2,
+            tc_offset_div2: sh.tc_offset_div2,
+            loop_filter_across_slices: sh.loop_filter_across_slices_enabled,
+            sao_luma: sh.slice_sao_luma,
+            sao_chroma: sh.slice_sao_chroma,
+        }
+    }
 }
 
 fn wpp_top_right_available(
@@ -765,9 +850,12 @@ fn decode_coding_quadtree(
     ctxs: &mut CabacContexts,
     sps: &Sps,
     pps: &Pps,
+    sh: &SliceHeader,
+    ref_lists: &RefPicLists,
     default_scaling: &ScalingLists,
     pic: &mut Picture,
     cu_depth: &mut [u8],
+    skip_grid: &mut [bool],
     st: &mut SliceDecodeState,
     x0: usize,
     y0: usize,
@@ -825,9 +913,12 @@ fn decode_coding_quadtree(
                     ctxs,
                     sps,
                     pps,
+                    sh,
+                    ref_lists,
                     default_scaling,
                     pic,
                     cu_depth,
+                    skip_grid,
                     st,
                     cx,
                     cy,
@@ -837,14 +928,17 @@ fn decode_coding_quadtree(
             }
         }
     } else {
-        decode_intra_cu(
+        decode_coding_unit(
             cabac,
             ctxs,
             sps,
             pps,
+            sh,
+            ref_lists,
             default_scaling,
             pic,
             cu_depth,
+            skip_grid,
             st,
             x0,
             y0,
@@ -853,6 +947,421 @@ fn decode_coding_quadtree(
         )?;
     }
     Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "single §7.3.8.5 coding_unit skip/inter/intra dispatch"
+)]
+fn decode_coding_unit(
+    cabac: &mut CabacDecoder<'_>,
+    ctxs: &mut CabacContexts,
+    sps: &Sps,
+    pps: &Pps,
+    sh: &SliceHeader,
+    ref_lists: &RefPicLists,
+    default_scaling: &ScalingLists,
+    pic: &mut Picture,
+    cu_depth: &mut [u8],
+    skip_grid: &mut [bool],
+    st: &mut SliceDecodeState,
+    x0: usize,
+    y0: usize,
+    log2_cb_size: u8,
+    cqt_depth: u8,
+) -> DecodeResult<()> {
+    let cb_size = 1_usize << log2_cb_size;
+    let transquant_bypass = if pps.transquant_bypass_enabled {
+        cabac.decode_bin(&mut ctxs.models[ctx::CU_TRANSQUANT_BYPASS_FLAG])? != 0
+    } else {
+        false
+    };
+
+    if sh.slice_type != SliceType::I {
+        let left_skip = x0 > 0
+            && pic.grid4_idx(x0 - 1, y0).is_some_and(|idx| {
+                let dbf = pic.deblock[idx];
+                dbf.has(DBF_MODE_VALID)
+                    && dbf.slice_addr == st.slice_id
+                    && dbf.tile_id == st.tile_id
+                    && skip_grid[idx]
+            });
+        let top_skip = y0 > 0
+            && pic.grid4_idx(x0, y0 - 1).is_some_and(|idx| {
+                let dbf = pic.deblock[idx];
+                dbf.has(DBF_MODE_VALID)
+                    && dbf.slice_addr == st.slice_id
+                    && dbf.tile_id == st.tile_id
+                    && skip_grid[idx]
+            });
+        let inc = usize::from(left_skip) + usize::from(top_skip);
+        let is_skip = cabac.decode_bin(&mut ctxs.models[ctx::CU_SKIP_FLAG + inc])? != 0;
+        if is_skip {
+            let merge_idx = decode_merge_idx(cabac, ctxs, sh.max_num_merge_cand)?;
+            let pu = PuCtx {
+                cu_x0: x0,
+                cu_y0: y0,
+                cb_size,
+                part_mode: PartMode::P2Nx2N,
+                part_idx: 0,
+                xp: x0,
+                yp: y0,
+                pw: cb_size,
+                ph: cb_size,
+                ctb_size: st.ctb_size,
+                slice_id: st.slice_id,
+                tile_id: st.tile_id,
+                log2_par_merge: pps.log2_parallel_merge_level,
+            };
+            let mf = derive_merge_candidate(pic, sh, ref_lists, pu, merge_idx);
+            mc_predict_pu(pic, sps, pps, sh, ref_lists, pu, mf)?;
+            let qg_log2 = sps.log2_ctb_size.saturating_sub(pps.diff_cu_qp_delta_depth);
+            let at_qg =
+                x0.is_multiple_of(1_usize << qg_log2) && y0.is_multiple_of(1_usize << qg_log2);
+            if pps.cu_qp_delta_enabled && at_qg {
+                st.qp_y = derive_qpy(st.qg_qp_y_pred, 0, sps.qp_bd_offset_y);
+            }
+            stamp_inter_pu(
+                pic,
+                cu_depth,
+                skip_grid,
+                st,
+                x0,
+                y0,
+                x0,
+                y0,
+                cb_size,
+                cb_size,
+                cqt_depth,
+                mf,
+                true,
+                transquant_bypass,
+            );
+            st.qp_y_prev = st.qp_y;
+            return Ok(());
+        }
+        let is_intra = cabac.decode_bin(&mut ctxs.models[ctx::PRED_MODE_FLAG])? != 0;
+        if !is_intra {
+            return decode_inter_cu(
+                cabac,
+                ctxs,
+                sps,
+                pps,
+                sh,
+                ref_lists,
+                default_scaling,
+                pic,
+                cu_depth,
+                skip_grid,
+                st,
+                x0,
+                y0,
+                log2_cb_size,
+                cqt_depth,
+                transquant_bypass,
+            );
+        }
+    }
+
+    decode_intra_cu(
+        cabac,
+        ctxs,
+        sps,
+        pps,
+        default_scaling,
+        pic,
+        cu_depth,
+        skip_grid,
+        st,
+        x0,
+        y0,
+        log2_cb_size,
+        cqt_depth,
+        transquant_bypass,
+    )
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn decode_inter_cu(
+    cabac: &mut CabacDecoder<'_>,
+    ctxs: &mut CabacContexts,
+    sps: &Sps,
+    pps: &Pps,
+    sh: &SliceHeader,
+    ref_lists: &RefPicLists,
+    default_scaling: &ScalingLists,
+    pic: &mut Picture,
+    cu_depth: &mut [u8],
+    skip_grid: &mut [bool],
+    st: &mut SliceDecodeState,
+    x0: usize,
+    y0: usize,
+    log2_cb_size: u8,
+    cqt_depth: u8,
+    transquant_bypass: bool,
+) -> DecodeResult<()> {
+    let cb_size = 1_usize << log2_cb_size;
+    let part_mode = decode_inter_part_mode(cabac, ctxs, sps, log2_cb_size)?;
+    let qg_log2 = sps.log2_ctb_size.saturating_sub(pps.diff_cu_qp_delta_depth);
+    let at_qg = x0.is_multiple_of(1_usize << qg_log2) && y0.is_multiple_of(1_usize << qg_log2);
+    if pps.cu_qp_delta_enabled && at_qg {
+        st.qp_y = derive_qpy(st.qg_qp_y_pred, 0, sps.qp_bd_offset_y);
+    }
+
+    let mut first_merge = false;
+    for part_idx in 0..part_mode.pu_count() {
+        let (xp, yp, pw, ph) = part_mode.pu_rect(x0, y0, cb_size, part_idx);
+        let pu = PuCtx {
+            cu_x0: x0,
+            cu_y0: y0,
+            cb_size,
+            part_mode,
+            part_idx,
+            xp,
+            yp,
+            pw,
+            ph,
+            ctb_size: st.ctb_size,
+            slice_id: st.slice_id,
+            tile_id: st.tile_id,
+            log2_par_merge: pps.log2_parallel_merge_level,
+        };
+        let merge_flag = cabac.decode_bin(&mut ctxs.models[ctx::MERGE_FLAG])? != 0;
+        if part_idx == 0 {
+            first_merge = merge_flag;
+        }
+        let mf = if merge_flag {
+            let merge_idx = decode_merge_idx(cabac, ctxs, sh.max_num_merge_cand)?;
+            derive_merge_candidate(pic, sh, ref_lists, pu, merge_idx)
+        } else {
+            let (pred_l0, pred_l1) = if sh.slice_type == SliceType::B {
+                if pw + ph == 12 {
+                    let is_l1 = cabac.decode_bin(&mut ctxs.models[ctx::INTER_PRED_IDC + 4])? != 0;
+                    (!is_l1, is_l1)
+                } else {
+                    let depth_ctx = usize::from(cqt_depth.min(3));
+                    if cabac.decode_bin(&mut ctxs.models[ctx::INTER_PRED_IDC + depth_ctx])? != 0 {
+                        (true, true)
+                    } else {
+                        let is_l1 =
+                            cabac.decode_bin(&mut ctxs.models[ctx::INTER_PRED_IDC + 4])? != 0;
+                        (!is_l1, is_l1)
+                    }
+                }
+            } else {
+                (true, false)
+            };
+            let mut mf = MvField {
+                ref_idx: [-1, -1],
+                pred_flag: [pred_l0, pred_l1],
+                ..MvField::default()
+            };
+            if pred_l0 {
+                let r_idx = decode_ref_idx(cabac, ctxs, sh.num_ref_idx_l0_active)?;
+                let mvd = decode_mvd(cabac, ctxs)?;
+                let mvp_flag = usize::from(cabac.decode_bin(&mut ctxs.models[ctx::MVP_FLAG])? != 0);
+                let mvp = derive_amvp_mv(pic, sh, ref_lists, pu, 0, r_idx, mvp_flag);
+                let entry = ref_lists
+                    .l0
+                    .get(r_idx)
+                    .ok_or(DecodeError::Invalid("ref_idx_l0 out of range"))?;
+                mf.ref_idx[0] = i8::try_from(r_idx).unwrap_or(0);
+                mf.ref_poc[0] = entry.poc;
+                mf.is_long_term[0] = entry.is_long_term;
+                mf.mv[0] = wrap_mv(mvp, mvd);
+            }
+            if pred_l1 {
+                let r_idx = decode_ref_idx(cabac, ctxs, sh.num_ref_idx_l1_active)?;
+                let mvd = if sh.mvd_l1_zero && pred_l0 {
+                    Mv::default()
+                } else {
+                    decode_mvd(cabac, ctxs)?
+                };
+                let mvp_flag = usize::from(cabac.decode_bin(&mut ctxs.models[ctx::MVP_FLAG])? != 0);
+                let mvp = derive_amvp_mv(pic, sh, ref_lists, pu, 1, r_idx, mvp_flag);
+                let entry = ref_lists
+                    .l1
+                    .get(r_idx)
+                    .ok_or(DecodeError::Invalid("ref_idx_l1 out of range"))?;
+                mf.ref_idx[1] = i8::try_from(r_idx).unwrap_or(0);
+                mf.ref_poc[1] = entry.poc;
+                mf.is_long_term[1] = entry.is_long_term;
+                mf.mv[1] = wrap_mv(mvp, mvd);
+            }
+            mf
+        };
+        mc_predict_pu(pic, sps, pps, sh, ref_lists, pu, mf)?;
+        stamp_inter_pu(
+            pic,
+            cu_depth,
+            skip_grid,
+            st,
+            x0,
+            y0,
+            xp,
+            yp,
+            pw,
+            ph,
+            cqt_depth,
+            mf,
+            false,
+            transquant_bypass,
+        );
+    }
+
+    let rqt_root_cbf = if part_mode == PartMode::P2Nx2N && first_merge {
+        true
+    } else {
+        cabac.decode_bin(&mut ctxs.models[ctx::RQT_ROOT_CBF])? != 0
+    };
+    if rqt_root_cbf {
+        let max_trafo_depth = sps.max_transform_hierarchy_depth_inter;
+        let force_root_split = max_trafo_depth == 0 && part_mode != PartMode::P2Nx2N;
+        let mut tu_ctx = TuDecodeCtx {
+            is_intra: false,
+            is_nxn: false,
+            force_root_split,
+            max_trafo_depth,
+            transquant_bypass,
+            luma_modes: [MODE_DC; 4],
+            chroma_mode: MODE_DC,
+            cu_x0: x0,
+            cu_y0: y0,
+            cb_size,
+        };
+        decode_transform_tree(
+            cabac,
+            ctxs,
+            sps,
+            pps,
+            default_scaling,
+            pic,
+            st,
+            &mut tu_ctx,
+            x0,
+            y0,
+            x0,
+            y0,
+            log2_cb_size,
+            0,
+            0,
+            true,
+            true,
+        )?;
+    }
+
+    let qp_i8 = i8::try_from(st.qp_y.clamp(-128, 127)).unwrap_or(26);
+    for by in (y0..y0 + cb_size).step_by(4) {
+        for bx in (x0..x0 + cb_size).step_by(4) {
+            if let Some(idx) = pic.grid4_idx(bx, by) {
+                pic.deblock[idx].qp_y = qp_i8;
+                if transquant_bypass {
+                    pic.deblock[idx].set(DBF_NO_LOOP_FILTER);
+                }
+            }
+        }
+    }
+    st.qp_y_prev = st.qp_y;
+    Ok(())
+}
+
+fn wrap_mv(mvp: Mv, mvd: Mv) -> Mv {
+    let wrap = |v: i32| -> i32 { ((v.wrapping_add(32768)) & 0xFFFF) - 32768 };
+    Mv {
+        x: wrap(mvp.x.wrapping_add(mvd.x)),
+        y: wrap(mvp.y.wrapping_add(mvd.y)),
+    }
+}
+
+fn decode_merge_idx(
+    cabac: &mut CabacDecoder<'_>,
+    ctxs: &mut CabacContexts,
+    max_num_merge_cand: u8,
+) -> DecodeResult<usize> {
+    if max_num_merge_cand <= 1 {
+        return Ok(0);
+    }
+    if cabac.decode_bin(&mut ctxs.models[ctx::MERGE_IDX])? == 0 {
+        return Ok(0);
+    }
+    let rem = cabac.decode_tu_bypass(u32::from(max_num_merge_cand - 2))?;
+    Ok(1 + usize::try_from(rem).unwrap_or(0))
+}
+
+fn decode_ref_idx(
+    cabac: &mut CabacDecoder<'_>,
+    ctxs: &mut CabacContexts,
+    num_active: u8,
+) -> DecodeResult<usize> {
+    if num_active <= 1 {
+        return Ok(0);
+    }
+    let max_idx = usize::from(num_active - 1);
+    let mut val = 0_usize;
+    while val < max_idx {
+        let bit = if val < 2 {
+            cabac.decode_bin(&mut ctxs.models[ctx::REF_IDX + val])?
+        } else {
+            cabac.decode_bypass()?
+        };
+        if bit == 0 {
+            break;
+        }
+        val += 1;
+    }
+    Ok(val)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stamp_inter_pu(
+    pic: &mut Picture,
+    cu_depth: &mut [u8],
+    skip_grid: &mut [bool],
+    st: &SliceDecodeState,
+    cu_left: usize,
+    cu_top: usize,
+    xp: usize,
+    yp: usize,
+    pw: usize,
+    ph: usize,
+    cqt_depth: u8,
+    mf: MvField,
+    is_skip: bool,
+    transquant_bypass: bool,
+) {
+    let qp_i8 = i8::try_from(st.qp_y.clamp(-128, 127)).unwrap_or(26);
+    for by in (yp..yp + ph).step_by(4) {
+        for bx in (xp..xp + pw).step_by(4) {
+            if let Some(idx) = pic.grid4_idx(bx, by) {
+                pic.pred_mode[idx] = BlockPredMode::Inter;
+                pic.mv_field[idx] = mf;
+                pic.deblock[idx].slice_addr = st.slice_id;
+                pic.deblock[idx].tile_id = st.tile_id;
+                pic.deblock[idx].qp_y = qp_i8;
+                pic.deblock[idx].set(DBF_DECODED | DBF_MODE_VALID);
+                if transquant_bypass {
+                    pic.deblock[idx].set(DBF_NO_LOOP_FILTER);
+                }
+                if bx == xp {
+                    pic.deblock[idx].set(DBF_VERT_PU_EDGE);
+                }
+                if by == yp {
+                    pic.deblock[idx].set(DBF_HORIZ_PU_EDGE);
+                }
+                // Per §8.7.2.3, every CU boundary is also a TU edge even when
+                // rqt_root_cbf == 0 / cu_skip_flag == 1 skips transform_tree.
+                if bx == cu_left {
+                    pic.deblock[idx].set(DBF_VERT_TU_EDGE);
+                }
+                if by == cu_top {
+                    pic.deblock[idx].set(DBF_HORIZ_TU_EDGE);
+                }
+                cu_depth[idx] = cqt_depth;
+                skip_grid[idx] = is_skip;
+            }
+        }
+    }
 }
 
 #[allow(
@@ -868,18 +1377,22 @@ fn decode_intra_cu(
     default_scaling: &ScalingLists,
     pic: &mut Picture,
     cu_depth: &mut [u8],
+    skip_grid: &mut [bool],
     st: &mut SliceDecodeState,
     x0: usize,
     y0: usize,
     log2_cb_size: u8,
     cqt_depth: u8,
+    transquant_bypass: bool,
 ) -> DecodeResult<()> {
     let cb_size = 1_usize << log2_cb_size;
-    let transquant_bypass = if pps.transquant_bypass_enabled {
-        cabac.decode_bin(&mut ctxs.models[ctx::CU_TRANSQUANT_BYPASS_FLAG])? != 0
-    } else {
-        false
-    };
+    for by in (y0..y0 + cb_size).step_by(4) {
+        for bx in (x0..x0 + cb_size).step_by(4) {
+            if let Some(idx) = pic.grid4_idx(bx, by) {
+                skip_grid[idx] = false;
+            }
+        }
+    }
     let is_nxn = if log2_cb_size == sps.log2_min_cb_size {
         cabac.decode_bin(&mut ctxs.models[ctx::PART_MODE])? == 0
     } else {
@@ -946,7 +1459,9 @@ fn decode_intra_cu(
 
     let max_trafo_depth = sps.max_transform_hierarchy_depth_intra + u8::from(is_nxn);
     let mut tu_ctx = TuDecodeCtx {
+        is_intra: true,
         is_nxn,
+        force_root_split: is_nxn,
         max_trafo_depth,
         transquant_bypass,
         luma_modes,
@@ -1100,6 +1615,12 @@ fn decode_pcm_cu(
                 pic.deblock[idx].tile_id = st.tile_id;
                 pic.deblock[idx].qp_y = qp_i8;
                 pic.deblock[idx].set(DBF_DECODED | DBF_MODE_VALID);
+                if bx == x0 {
+                    pic.deblock[idx].set(DBF_VERT_PU_EDGE | DBF_VERT_TU_EDGE);
+                }
+                if by == y0 {
+                    pic.deblock[idx].set(DBF_HORIZ_PU_EDGE | DBF_HORIZ_TU_EDGE);
+                }
                 if sps.pcm_loop_filter_disabled {
                     pic.deblock[idx].set(DBF_NO_LOOP_FILTER);
                 }
@@ -1111,8 +1632,14 @@ fn decode_pcm_cu(
     cabac.restart_at(start_byte + total_bytes)
 }
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "orthogonal §7.3.8.8 transform_tree flags"
+)]
 struct TuDecodeCtx {
+    is_intra: bool,
     is_nxn: bool,
+    force_root_split: bool,
     max_trafo_depth: u8,
     transquant_bypass: bool,
     luma_modes: [u8; 4],
@@ -1149,12 +1676,12 @@ fn decode_transform_tree(
     let split = if log2_n <= sps.log2_max_tb_size
         && log2_n > sps.log2_min_tb_size
         && trafo_depth < tu.max_trafo_depth
-        && !(tu.is_nxn && trafo_depth == 0)
+        && !(tu.force_root_split && trafo_depth == 0)
     {
         let inc = usize::from(5_u8.saturating_sub(log2_n));
         cabac.decode_bin(&mut ctxs.models[ctx::SPLIT_TRANSFORM_FLAG + inc])? != 0
     } else {
-        log2_n > sps.log2_max_tb_size || (tu.is_nxn && trafo_depth == 0)
+        log2_n > sps.log2_max_tb_size || (tu.force_root_split && trafo_depth == 0)
     };
 
     let mut u_coded = false;
@@ -1204,9 +1731,14 @@ fn decode_transform_tree(
         return Ok(());
     }
 
-    // Leaf transform_unit (§7.3.8.10, Table 9-37): ctxInc=1 at trafoDepth==0, 0 when > 0.
-    let cbf_luma_ctx = usize::from(trafo_depth == 0);
-    let cbf_luma = cabac.decode_bin(&mut ctxs.models[ctx::CBF_LUMA + cbf_luma_ctx])? != 0;
+    // Leaf transform_unit (§7.3.8.10, Table 9-37): for inter root TU with
+    // both chroma CBFs zero, cbf_luma is inferred 1 (rqt_root_cbf was 1).
+    let cbf_luma = if !tu.is_intra && trafo_depth == 0 && !u_coded && !v_coded {
+        true
+    } else {
+        let cbf_luma_ctx = usize::from(trafo_depth == 0);
+        cabac.decode_bin(&mut ctxs.models[ctx::CBF_LUMA + cbf_luma_ctx])? != 0
+    };
 
     let has_chroma = (log2_n > 2) || (blk_idx == 3);
     // Per §7.3.8.10 transform_unit, delta_qp checks cbf_luma || cbf_cb || cbf_cr
@@ -1240,24 +1772,28 @@ fn decode_transform_tree(
     let mut recon_buf = [0_u16; 1024];
     let mut coeff_buf = [0_i32; 1024];
 
-    let luma_ref_ctx = IntraRefCtx {
-        x0,
-        y0,
-        n_tbs: n_luma,
-        c_idx: 0,
-        bit_depth: sps.bit_depth_luma,
-        slice_id: st.slice_id,
-        tile_id: st.tile_id,
-        constrained_intra_pred: pps.constrained_intra_pred,
-        strong_intra_smoothing: sps.strong_intra_smoothing_enabled,
-        intra_smoothing_disabled: sps.rext.intra_smoothing_disabled,
-    };
-    predict_intra_block(
-        pic,
-        luma_ref_ctx,
-        luma_mode,
-        &mut pred_buf[..n_luma * n_luma],
-    );
+    if tu.is_intra {
+        let luma_ref_ctx = IntraRefCtx {
+            x0,
+            y0,
+            n_tbs: n_luma,
+            c_idx: 0,
+            bit_depth: sps.bit_depth_luma,
+            slice_id: st.slice_id,
+            tile_id: st.tile_id,
+            constrained_intra_pred: pps.constrained_intra_pred,
+            strong_intra_smoothing: sps.strong_intra_smoothing_enabled,
+            intra_smoothing_disabled: sps.rext.intra_smoothing_disabled,
+        };
+        predict_intra_block(
+            pic,
+            luma_ref_ctx,
+            luma_mode,
+            &mut pred_buf[..n_luma * n_luma],
+        );
+    } else if cbf_luma {
+        read_block_from_plane(pic, 0, x0, y0, n_luma, &mut pred_buf[..n_luma * n_luma]);
+    }
     if cbf_luma {
         let tskip = decode_residual_coding(
             cabac,
@@ -1267,7 +1803,7 @@ fn decode_transform_tree(
             ResidualCtx {
                 log2_n,
                 c_idx: 0,
-                is_intra: true,
+                is_intra: tu.is_intra,
                 intra_mode: luma_mode,
                 transquant_bypass: tu.transquant_bypass,
             },
@@ -1280,7 +1816,7 @@ fn decode_transform_tree(
             TransformCtx {
                 log2_n,
                 c_idx: 0,
-                is_intra: true,
+                is_intra: tu.is_intra,
                 bit_depth: sps.bit_depth_luma,
                 qp_prime: st.qp_y + sps.qp_bd_offset_y,
                 transquant_bypass: tu.transquant_bypass,
@@ -1291,7 +1827,7 @@ fn decode_transform_tree(
             &mut recon_buf[..n_luma * n_luma],
         );
         write_block_to_plane(pic, 0, x0, y0, n_luma, &recon_buf[..n_luma * n_luma]);
-    } else {
+    } else if tu.is_intra {
         write_block_to_plane(pic, 0, x0, y0, n_luma, &pred_buf[..n_luma * n_luma]);
     }
 
@@ -1344,19 +1880,23 @@ fn decode_transform_tree(
             ),
         ];
         for (c_idx, cbf, qp_prime) in chroma_specs {
-            let ref_ctx = IntraRefCtx {
-                x0: cx0,
-                y0: cy0,
-                n_tbs: n_c,
-                c_idx,
-                bit_depth: sps.bit_depth_chroma,
-                slice_id: st.slice_id,
-                tile_id: st.tile_id,
-                constrained_intra_pred: pps.constrained_intra_pred,
-                strong_intra_smoothing: sps.strong_intra_smoothing_enabled,
-                intra_smoothing_disabled: sps.rext.intra_smoothing_disabled,
-            };
-            predict_intra_block(pic, ref_ctx, tu.chroma_mode, &mut pred_buf[..n_c * n_c]);
+            if tu.is_intra {
+                let ref_ctx = IntraRefCtx {
+                    x0: cx0,
+                    y0: cy0,
+                    n_tbs: n_c,
+                    c_idx,
+                    bit_depth: sps.bit_depth_chroma,
+                    slice_id: st.slice_id,
+                    tile_id: st.tile_id,
+                    constrained_intra_pred: pps.constrained_intra_pred,
+                    strong_intra_smoothing: sps.strong_intra_smoothing_enabled,
+                    intra_smoothing_disabled: sps.rext.intra_smoothing_disabled,
+                };
+                predict_intra_block(pic, ref_ctx, tu.chroma_mode, &mut pred_buf[..n_c * n_c]);
+            } else if cbf {
+                read_block_from_plane(pic, c_idx, cx0, cy0, n_c, &mut pred_buf[..n_c * n_c]);
+            }
             if cbf {
                 let tskip = decode_residual_coding(
                     cabac,
@@ -1366,7 +1906,7 @@ fn decode_transform_tree(
                     ResidualCtx {
                         log2_n: log2_c,
                         c_idx,
-                        is_intra: true,
+                        is_intra: tu.is_intra,
                         intra_mode: tu.chroma_mode,
                         transquant_bypass: tu.transquant_bypass,
                     },
@@ -1379,7 +1919,7 @@ fn decode_transform_tree(
                     TransformCtx {
                         log2_n: log2_c,
                         c_idx,
-                        is_intra: true,
+                        is_intra: tu.is_intra,
                         bit_depth: sps.bit_depth_chroma,
                         qp_prime,
                         transquant_bypass: tu.transquant_bypass,
@@ -1390,12 +1930,33 @@ fn decode_transform_tree(
                     &mut recon_buf[..n_c * n_c],
                 );
                 write_block_to_plane(pic, c_idx, cx0, cy0, n_c, &recon_buf[..n_c * n_c]);
-            } else {
+            } else if tu.is_intra {
                 write_block_to_plane(pic, c_idx, cx0, cy0, n_c, &pred_buf[..n_c * n_c]);
             }
         }
     }
     Ok(())
+}
+
+fn read_block_from_plane(
+    pic: &Picture,
+    c_idx: usize,
+    x0: usize,
+    y0: usize,
+    size: usize,
+    dst: &mut [u16],
+) {
+    let plane = &pic.planes[c_idx];
+    for y in 0..size {
+        let sy = y0 + y;
+        if sy >= plane.height {
+            break;
+        }
+        let max_w = plane.width.saturating_sub(x0).min(size);
+        let src_off = sy * plane.stride + x0;
+        let dst_off = y * size;
+        dst[dst_off..dst_off + max_w].copy_from_slice(&plane.data[src_off..src_off + max_w]);
+    }
 }
 
 fn write_block_to_plane(
