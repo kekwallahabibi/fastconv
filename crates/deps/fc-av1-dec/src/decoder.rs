@@ -9,7 +9,9 @@ use crate::enums::{
     FrameType, INTRA_FRAME, LAST_FRAME, MAX_FRAME_BUFFER_BYTES, MAX_OBUS_PER_PACKET,
     NUM_REF_FRAMES, ObuType, PRIMARY_REF_NONE, REFMVS_LIMIT, RESTORE_NONE,
 };
-use crate::filters::{apply_cdef, apply_loop_filter, apply_loop_restoration, apply_superres};
+use crate::filters::{
+    apply_cdef, apply_loop_filter, apply_loop_restoration, apply_superres, cdef_needs_copy,
+};
 use crate::frame::{
     DecodedFrame, MiInfo, PlaneData, RefSlot, RestorationUnit, SavedMv, get_relative_dist,
 };
@@ -248,14 +250,23 @@ impl CoreDecoder {
             .saturating_add(grain_bytes)
     }
 
+    fn effective_memory_limit(&self) -> u64 {
+        if self.settings.memory_limit_bytes == 0 {
+            MAX_FRAME_BUFFER_BYTES
+        } else {
+            self.settings.memory_limit_bytes.min(MAX_FRAME_BUFFER_BYTES)
+        }
+    }
+
     fn check_budget(&self, extra_bytes: u64) -> Result<()> {
         let live = self.retained_bytes();
         let projected = live
             .checked_add(extra_bytes)
             .ok_or_else(|| Error::limit("decoder memory budget overflow"))?;
-        if projected > MAX_FRAME_BUFFER_BYTES {
+        let cap = self.effective_memory_limit();
+        if projected > cap {
             return Err(Error::limit(format!(
-                "decoder live memory {projected} bytes exceeds 1 GiB shared budget"
+                "decoder live memory {projected} bytes exceeds {cap}-byte shared budget"
             )));
         }
         Ok(())
@@ -650,6 +661,12 @@ impl CoreDecoder {
     }
 
     fn finalize_frame(&mut self) -> Result<()> {
+        let res = self.finalize_frame_inner();
+        self.clear_pending();
+        res
+    }
+
+    fn finalize_frame_inner(&mut self) -> Result<()> {
         let seq = self
             .seq
             .as_ref()
@@ -696,7 +713,7 @@ impl CoreDecoder {
         };
 
         // 2. CDEF (Section 7.15)
-        if seq.enable_cdef && !hdr.coded_lossless && !hdr.allow_intrabc {
+        if cdef_needs_copy(&hdr, &seq) {
             let live_copy = planes_bytes
                 .saturating_mul(2)
                 .saturating_add(Self::planes_capacity_bytes(&pre_cdef));
@@ -1018,7 +1035,6 @@ impl CoreDecoder {
                 });
             }
         }
-        self.clear_pending();
         Ok(())
     }
 }
@@ -1101,6 +1117,45 @@ mod tests {
             unretained_extra - retained_extra,
             mono_frame.allocated_bytes()
         );
+
+        // Caller-supplied memory_limit_bytes tightens the shared cap below 1 GiB.
+        let capped_dec = CoreDecoder::new(Settings {
+            memory_limit_bytes: 1024,
+            ..Settings::default()
+        })?;
+        assert!(capped_dec.check_budget(1024).is_ok());
+        assert!(matches!(
+            capped_dec.check_budget(1025),
+            Err(Error::ResourceLimit(_))
+        ));
+
+        // Failing finalize_frame must release all remaining pending allocations.
+        let mut failing_dec = CoreDecoder::new(Settings::default())?;
+        failing_dec.pending_tile_seen.reserve_exact(128);
+        assert!(failing_dec.retained_bytes() >= 128);
+        assert!(failing_dec.finalize_frame().is_err());
+        assert_eq!(failing_dec.retained_bytes(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn intrabc_adapts_only_intrabc_mv_context_leaving_inter_untouched() -> Result<()> {
+        const IBC_OBU: &[u8] = include_bytes!("../tests/intrabc_256x256.obu");
+        let mut dec = CoreDecoder::new(Settings::default())?;
+        assert!(dec.decode(IBC_OBU)?.is_some());
+        let saved = dec.refs[0]
+            .saved_cdfs
+            .as_ref()
+            .ok_or_else(|| Error::invalid("expected saved_cdfs on intrabc keyframe"))?;
+        let default_mv = crate::cdf::MvCdfs::default_cdfs();
+        // Inter MV context (0) must remain completely untouched after decoding intrabc blocks.
+        assert_eq!(saved.mv[0], default_mv);
+        // Intrabc MV context (1) must have adapted from the default tables.
+        assert_ne!(saved.mv[1], default_mv);
+        // Inheriting saved_cdfs into a subsequent inter frame preserves mv[0] untouched.
+        let mut loaded = TileCdfs::new_boxed(0);
+        loaded.copy_from(saved);
+        assert_eq!(loaded.mv[0], default_mv);
         Ok(())
     }
 }

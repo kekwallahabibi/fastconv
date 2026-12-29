@@ -107,6 +107,7 @@ fn malformed_obu_size_and_frame_size_limit_rejected() -> fc_av1_dec::Result<()> 
         threads: 1,
         frame_size_limit: 32,
         max_frame_delay: 1,
+        memory_limit_bytes: 0,
     };
     let mut limited = Decoder::with_settings(settings)?;
     assert!(matches!(
@@ -122,12 +123,14 @@ fn settings_threads_zero_accepted_and_max_frame_delay_validated() {
         threads: 0,
         frame_size_limit: 0,
         max_frame_delay: 1,
+        memory_limit_bytes: 0,
     };
     assert!(Decoder::with_settings(auto).is_ok());
     let bad = Settings {
         threads: 1,
         frame_size_limit: 0,
         max_frame_delay: 65,
+        memory_limit_bytes: 0,
     };
     assert!(matches!(
         Decoder::with_settings(bad),

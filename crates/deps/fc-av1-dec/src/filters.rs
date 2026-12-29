@@ -588,6 +588,19 @@ fn cdef_find_direction(
 }
 
 /// Applies CDEF filtering to the frame (Section 7.15).
+/// Returns `true` when `apply_cdef` will allocate a source copy of the planes.
+pub(crate) fn cdef_needs_copy(hdr: &FrameHeader, seq: &SequenceHeader) -> bool {
+    seq.enable_cdef
+        && !hdr.coded_lossless
+        && !hdr.allow_intrabc
+        && (0..(1_usize << hdr.cdef_bits)).any(|i| {
+            hdr.cdef_y_pri_strength[i] != 0
+                || hdr.cdef_y_sec_strength[i] != 0
+                || hdr.cdef_uv_pri_strength[i] != 0
+                || hdr.cdef_uv_sec_strength[i] != 0
+        })
+}
+
 pub(crate) fn apply_cdef(
     planes: &mut [Vec<u16>; 3],
     strides: [usize; 3],
@@ -595,16 +608,7 @@ pub(crate) fn apply_cdef(
     seq: &SequenceHeader,
     mi_grid: &[MiInfo],
 ) -> Result<()> {
-    if !seq.enable_cdef || hdr.coded_lossless || hdr.allow_intrabc {
-        return Ok(());
-    }
-    let has_any = (0..(1_usize << hdr.cdef_bits)).any(|i| {
-        hdr.cdef_y_pri_strength[i] != 0
-            || hdr.cdef_y_sec_strength[i] != 0
-            || hdr.cdef_uv_pri_strength[i] != 0
-            || hdr.cdef_uv_sec_strength[i] != 0
-    });
-    if !has_any {
+    if !cdef_needs_copy(hdr, seq) {
         return Ok(());
     }
     let bd = seq.bit_depth;

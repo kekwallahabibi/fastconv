@@ -1887,7 +1887,7 @@ fn set_frame_refs(
         let mut best: Option<(usize, i32)> = None;
         for (i, &u) in used.iter().enumerate() {
             let h = shifted_hints[i];
-            if !u && h <= cur && best.is_none_or(|(_, bh)| h > bh) {
+            if !u && h <= cur && best.is_none_or(|(_, bh)| h >= bh) {
                 best = Some((i, h));
             }
         }
@@ -1897,7 +1897,7 @@ fn set_frame_refs(
         let mut best: Option<(usize, i32)> = None;
         for (i, &u) in used.iter().enumerate() {
             let h = shifted_hints[i];
-            if !u && h >= cur && best.is_none_or(|(_, bh)| h > bh) {
+            if !u && h >= cur && best.is_none_or(|(_, bh)| h >= bh) {
                 best = Some((i, h));
             }
         }
@@ -1935,7 +1935,7 @@ fn set_frame_refs(
         }
         used[alt2] = true;
     }
-    for slot_pos in [1_usize, 2, 4, 5, 3] {
+    for slot_pos in [1_usize, 2, 4, 5, 6] {
         if ref_idx[slot_pos] < 0
             && let Some(cand) = find_latest_forward(&used, cur_oh)
         {
@@ -2110,6 +2110,33 @@ mod tests {
         assert_eq!(out[5], 6); // ALTREF2 = next earliest backward (12)
         assert_eq!(out[1], 2); // LAST2 = latest forward (7)
         assert_eq!(out[2], 3); // LAST3 = next latest forward (6)
+
+        // Forward latest tie selects the higher slot index (AV1 §7.8 uses >=).
+        let fwd_tie = [9_u32, 8, 7, 7, 5, 11, 12, 13];
+        let fwd_refs: [RefSlot; NUM_REF_FRAMES] = std::array::from_fn(|i| RefSlot {
+            order_hint: fwd_tie[i],
+            ..RefSlot::default()
+        });
+        set_frame_refs(&seq, &fwd_refs, 10, 0, 1, &mut out)?;
+        assert_eq!(out[1], 3); // LAST2 = slot 3 over tied slot 2
+
+        // Backward latest tie selects the higher slot index (AV1 §7.8 uses >=).
+        let bwd_tie = [9_u32, 8, 7, 6, 5, 11, 13, 13];
+        let bwd_refs: [RefSlot; NUM_REF_FRAMES] = std::array::from_fn(|i| RefSlot {
+            order_hint: bwd_tie[i],
+            ..RefSlot::default()
+        });
+        set_frame_refs(&seq, &bwd_refs, 10, 0, 1, &mut out)?;
+        assert_eq!(out[6], 7); // ALTREF = slot 7 over tied slot 6
+
+        // All references in the past: remaining-fill loop assigns ALTREF (6) before fallback.
+        let past_hints = [9_u32, 8, 7, 6, 5, 4, 3, 2];
+        let past_refs: [RefSlot; NUM_REF_FRAMES] = std::array::from_fn(|i| RefSlot {
+            order_hint: past_hints[i],
+            ..RefSlot::default()
+        });
+        set_frame_refs(&seq, &past_refs, 10, 0, 1, &mut out)?;
+        assert_eq!(out[6], 6); // ALTREF = latest remaining forward (hint 3, slot 6)
         Ok(())
     }
 }

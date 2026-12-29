@@ -291,6 +291,67 @@ const fn inverse_recenter(r: i32, v: i32) -> i32 {
 
 /// Complete tile/saved CDF state for AV1 decoding.
 /// Always heap-allocated (`Box<TileCdfs>`) to keep stack usage tiny.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MvCdfs {
+    pub(crate) class0_hp: [[u16; 3]; 2],
+    pub(crate) hp: [[u16; 3]; 2],
+    pub(crate) sign: [[u16; 3]; 2],
+    pub(crate) bit: [[[u16; 3]; 10]; 2],
+    pub(crate) class0_bit: [[u16; 3]; 2],
+    pub(crate) joint: [u16; 5],
+    pub(crate) class: [[u16; 12]; 2],
+    pub(crate) class0_fr: [[[u16; 5]; 2]; 2],
+    pub(crate) fr: [[u16; 5]; 2],
+}
+
+impl MvCdfs {
+    pub(crate) fn default_cdfs() -> Self {
+        Self {
+            class0_hp: [dt::DEFAULT_MV_CLASS0_HP_CDF; 2],
+            hp: [dt::DEFAULT_MV_HP_CDF; 2],
+            sign: [dt::DEFAULT_MV_SIGN_CDF; 2],
+            bit: [dt::DEFAULT_MV_BIT_CDF; 2],
+            class0_bit: [dt::DEFAULT_MV_CLASS0_BIT_CDF; 2],
+            joint: dt::DEFAULT_MV_JOINT_CDF,
+            class: dt::DEFAULT_MV_CLASS_CDF,
+            class0_fr: dt::DEFAULT_MV_CLASS0_FR_CDF,
+            fr: dt::DEFAULT_MV_FR_CDF,
+        }
+    }
+
+    fn reset_counters(&mut self) {
+        for r in &mut self.class0_hp {
+            r[2] = 0;
+        }
+        for r in &mut self.hp {
+            r[2] = 0;
+        }
+        for r in &mut self.sign {
+            r[2] = 0;
+        }
+        for a in &mut self.bit {
+            for r in a {
+                r[2] = 0;
+            }
+        }
+        for r in &mut self.class0_bit {
+            r[2] = 0;
+        }
+        self.joint[4] = 0;
+        for r in &mut self.class {
+            r[11] = 0;
+        }
+        for a in &mut self.class0_fr {
+            for r in a {
+                r[4] = 0;
+            }
+        }
+        for r in &mut self.fr {
+            r[4] = 0;
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TileCdfs {
     pub(crate) intra_frame_y_mode: [[[u16; 14]; 5]; 5],
@@ -313,11 +374,7 @@ pub(crate) struct TileCdfs {
     pub(crate) filter_intra: [[u16; 3]; 22],
     pub(crate) segment_id: [[u16; 9]; 3],
     pub(crate) segment_id_predicted: [[u16; 3]; 3],
-    pub(crate) mv_class0_hp: [[u16; 3]; 2],
-    pub(crate) mv_hp: [[u16; 3]; 2],
-    pub(crate) mv_sign: [[u16; 3]; 2],
-    pub(crate) mv_bit: [[[u16; 3]; 10]; 2],
-    pub(crate) mv_class0_bit: [[u16; 3]; 2],
+    pub(crate) mv: [MvCdfs; 2],
     pub(crate) new_mv: [[u16; 3]; 6],
     pub(crate) zero_mv: [[u16; 3]; 2],
     pub(crate) ref_mv: [[u16; 3]; 6],
@@ -332,10 +389,6 @@ pub(crate) struct TileCdfs {
     pub(crate) compound_mode: [[u16; 9]; 8],
     pub(crate) interp_filter: [[u16; 4]; 16],
     pub(crate) motion_mode: [[u16; 4]; 22],
-    pub(crate) mv_joint: [u16; 5],
-    pub(crate) mv_class: [[u16; 12]; 2],
-    pub(crate) mv_class0_fr: [[[u16; 5]; 2]; 2],
-    pub(crate) mv_fr: [[u16; 5]; 2],
     pub(crate) palette_y_size: [[u16; 8]; 7],
     pub(crate) palette_uv_size: [[u16; 8]; 7],
     pub(crate) palette_size_2_y_color: [[u16; 3]; 5],
@@ -416,11 +469,7 @@ impl TileCdfs {
             filter_intra: dt::DEFAULT_FILTER_INTRA_CDF,
             segment_id: dt::DEFAULT_SEGMENT_ID_CDF,
             segment_id_predicted: dt::DEFAULT_SEGMENT_ID_PREDICTED_CDF,
-            mv_class0_hp: [dt::DEFAULT_MV_CLASS0_HP_CDF; 2],
-            mv_hp: [dt::DEFAULT_MV_HP_CDF; 2],
-            mv_sign: [dt::DEFAULT_MV_SIGN_CDF; 2],
-            mv_bit: [dt::DEFAULT_MV_BIT_CDF; 2],
-            mv_class0_bit: [dt::DEFAULT_MV_CLASS0_BIT_CDF; 2],
+            mv: [MvCdfs::default_cdfs(), MvCdfs::default_cdfs()],
             new_mv: dt::DEFAULT_NEW_MV_CDF,
             zero_mv: dt::DEFAULT_ZERO_MV_CDF,
             ref_mv: dt::DEFAULT_REF_MV_CDF,
@@ -435,10 +484,6 @@ impl TileCdfs {
             compound_mode: dt::DEFAULT_COMPOUND_MODE_CDF,
             interp_filter: dt::DEFAULT_INTERP_FILTER_CDF,
             motion_mode: dt::DEFAULT_MOTION_MODE_CDF,
-            mv_joint: dt::DEFAULT_MV_JOINT_CDF,
-            mv_class: dt::DEFAULT_MV_CLASS_CDF,
-            mv_class0_fr: dt::DEFAULT_MV_CLASS0_FR_CDF,
-            mv_fr: dt::DEFAULT_MV_FR_CDF,
             palette_y_size: dt::DEFAULT_PALETTE_Y_SIZE_CDF,
             palette_uv_size: dt::DEFAULT_PALETTE_UV_SIZE_CDF,
             palette_size_2_y_color: dt::DEFAULT_PALETTE_SIZE_2_Y_COLOR_CDF,
@@ -550,11 +595,7 @@ impl TileCdfs {
         self.filter_intra = dt::DEFAULT_FILTER_INTRA_CDF;
         self.segment_id = dt::DEFAULT_SEGMENT_ID_CDF;
         self.segment_id_predicted = dt::DEFAULT_SEGMENT_ID_PREDICTED_CDF;
-        self.mv_class0_hp = [dt::DEFAULT_MV_CLASS0_HP_CDF; 2];
-        self.mv_hp = [dt::DEFAULT_MV_HP_CDF; 2];
-        self.mv_sign = [dt::DEFAULT_MV_SIGN_CDF; 2];
-        self.mv_bit = [dt::DEFAULT_MV_BIT_CDF; 2];
-        self.mv_class0_bit = [dt::DEFAULT_MV_CLASS0_BIT_CDF; 2];
+        self.mv = [MvCdfs::default_cdfs(), MvCdfs::default_cdfs()];
         self.new_mv = dt::DEFAULT_NEW_MV_CDF;
         self.zero_mv = dt::DEFAULT_ZERO_MV_CDF;
         self.ref_mv = dt::DEFAULT_REF_MV_CDF;
@@ -569,10 +610,6 @@ impl TileCdfs {
         self.compound_mode = dt::DEFAULT_COMPOUND_MODE_CDF;
         self.interp_filter = dt::DEFAULT_INTERP_FILTER_CDF;
         self.motion_mode = dt::DEFAULT_MOTION_MODE_CDF;
-        self.mv_joint = dt::DEFAULT_MV_JOINT_CDF;
-        self.mv_class = dt::DEFAULT_MV_CLASS_CDF;
-        self.mv_class0_fr = dt::DEFAULT_MV_CLASS0_FR_CDF;
-        self.mv_fr = dt::DEFAULT_MV_FR_CDF;
         self.palette_y_size = dt::DEFAULT_PALETTE_Y_SIZE_CDF;
         self.palette_uv_size = dt::DEFAULT_PALETTE_UV_SIZE_CDF;
         self.palette_size_2_y_color = dt::DEFAULT_PALETTE_SIZE_2_Y_COLOR_CDF;
@@ -662,11 +699,9 @@ impl TileCdfs {
         z2(&mut self.filter_intra);
         z2(&mut self.segment_id);
         z2(&mut self.segment_id_predicted);
-        z2(&mut self.mv_class0_hp);
-        z2(&mut self.mv_hp);
-        z2(&mut self.mv_sign);
-        z3(&mut self.mv_bit);
-        z2(&mut self.mv_class0_bit);
+        for mv in &mut self.mv {
+            mv.reset_counters();
+        }
         z2(&mut self.new_mv);
         z2(&mut self.zero_mv);
         z2(&mut self.ref_mv);
@@ -681,10 +716,6 @@ impl TileCdfs {
         z2(&mut self.compound_mode);
         z2(&mut self.interp_filter);
         z2(&mut self.motion_mode);
-        z1(&mut self.mv_joint);
-        z2(&mut self.mv_class);
-        z3(&mut self.mv_class0_fr);
-        z2(&mut self.mv_fr);
         z2(&mut self.palette_y_size);
         z2(&mut self.palette_uv_size);
         z2(&mut self.palette_size_2_y_color);

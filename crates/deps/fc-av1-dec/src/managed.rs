@@ -64,6 +64,9 @@ pub struct Settings {
     /// Maximum frame delay (scalar decoder outputs synchronously with effective
     /// delay `1`; values `<= 64` are accepted for API compatibility).
     pub max_frame_delay: u32,
+    /// Shared live heap byte budget for this decoder instance; `0` uses the
+    /// built-in 1 GiB ceiling, and non-zero values are clamped to that ceiling.
+    pub memory_limit_bytes: u64,
 }
 
 impl Default for Settings {
@@ -72,6 +75,7 @@ impl Default for Settings {
             threads: 1,
             frame_size_limit: 0,
             max_frame_delay: 1,
+            memory_limit_bytes: 0,
         }
     }
 }

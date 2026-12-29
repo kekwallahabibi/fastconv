@@ -924,7 +924,7 @@ impl<'a> TileCtx<'a> {
                     col: 0,
                 }
             };
-            let diff = self.read_mv(sym)?;
+            let diff = self.read_mv(sym, 1)?; // MV_INTRABC_CONTEXT
             let raw_row = (i32::from(pred_mv.row) + i32::from(diff.row)).clamp(-16384, 16384);
             let raw_col = (i32::from(pred_mv.col) + i32::from(diff.col)).clamp(-16384, 16384);
             let bw4 = usize::from(NUM_4X4_BLOCKS_WIDE[bsize as usize]);
@@ -1467,7 +1467,7 @@ impl<'a> TileCtx<'a> {
                 stack.ref_stack_mv[pos][i]
             };
             if comp_mode == NEWMV {
-                let diff = self.read_mv(sym)?;
+                let diff = self.read_mv(sym, 0)?;
                 self.cur_mv[i] = MotionVector {
                     row: (i32::from(pred_mv.row) + i32::from(diff.row)).clamp(-16384, 16384) as i16,
                     col: (i32::from(pred_mv.col) + i32::from(diff.col)).clamp(-16384, 16384) as i16,
@@ -1982,33 +1982,39 @@ impl<'a> TileCtx<'a> {
         Ok(())
     }
 
-    fn read_mv(&mut self, sym: &mut SymbolDecoder<'_>) -> Result<MotionVector> {
-        let joint = sym.read_symbol(&mut self.cdfs.mv_joint)?;
+    fn read_mv(&mut self, sym: &mut SymbolDecoder<'_>, mv_ctx: usize) -> Result<MotionVector> {
+        let joint = sym.read_symbol(&mut self.cdfs.mv[mv_ctx].joint)?;
         let row = if joint == 2 || joint == 3 {
-            self.read_mv_component(0, sym)?
+            self.read_mv_component(0, sym, mv_ctx)?
         } else {
             0
         };
         let col = if joint == 1 || joint == 3 {
-            self.read_mv_component(1, sym)?
+            self.read_mv_component(1, sym, mv_ctx)?
         } else {
             0
         };
         Ok(MotionVector { row, col })
     }
 
-    fn read_mv_component(&mut self, comp: usize, sym: &mut SymbolDecoder<'_>) -> Result<i16> {
-        let sign = sym.read_symbol(&mut self.cdfs.mv_sign[comp])? != 0;
-        let mv_class = sym.read_symbol(&mut self.cdfs.mv_class[comp])?;
+    fn read_mv_component(
+        &mut self,
+        comp: usize,
+        sym: &mut SymbolDecoder<'_>,
+        mv_ctx: usize,
+    ) -> Result<i16> {
+        let mv_cdf = &mut self.cdfs.mv[mv_ctx];
+        let sign = sym.read_symbol(&mut mv_cdf.sign[comp])? != 0;
+        let mv_class = sym.read_symbol(&mut mv_cdf.class[comp])?;
         let mag = if mv_class == 0 {
-            let class0_bit = sym.read_symbol(&mut self.cdfs.mv_class0_bit[comp])?;
+            let class0_bit = sym.read_symbol(&mut mv_cdf.class0_bit[comp])?;
             let fr = if self.hdr.force_integer_mv {
                 3
             } else {
-                sym.read_symbol(&mut self.cdfs.mv_class0_fr[comp][class0_bit])?
+                sym.read_symbol(&mut mv_cdf.class0_fr[comp][class0_bit])?
             };
             let hp = if self.hdr.allow_high_precision_mv {
-                sym.read_symbol(&mut self.cdfs.mv_class0_hp[comp])?
+                sym.read_symbol(&mut mv_cdf.class0_hp[comp])?
             } else {
                 1
             };
@@ -2016,16 +2022,16 @@ impl<'a> TileCtx<'a> {
         } else {
             let mut d = 0_usize;
             for i in 0..mv_class.min(10) {
-                let bit = sym.read_symbol(&mut self.cdfs.mv_bit[comp][i])?;
+                let bit = sym.read_symbol(&mut mv_cdf.bit[comp][i])?;
                 d |= bit << i;
             }
             let fr = if self.hdr.force_integer_mv {
                 3
             } else {
-                sym.read_symbol(&mut self.cdfs.mv_fr[comp])?
+                sym.read_symbol(&mut mv_cdf.fr[comp])?
             };
             let hp = if self.hdr.allow_high_precision_mv {
-                sym.read_symbol(&mut self.cdfs.mv_hp[comp])?
+                sym.read_symbol(&mut mv_cdf.hp[comp])?
             } else {
                 1
             };

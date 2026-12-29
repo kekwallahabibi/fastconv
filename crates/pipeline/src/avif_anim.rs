@@ -100,7 +100,12 @@ fn parse_config() -> fc_avif_parse::DecodeConfig {
 }
 
 #[cfg(feature = "img-avif-dec")]
-fn decoder_settings(width: u32, height: u32, frame_memory_limit: u64) -> Rav1dSettings {
+fn decoder_settings(
+    width: u32,
+    height: u32,
+    frame_memory_limit: u64,
+    memory_limit_bytes: u64,
+) -> Rav1dSettings {
     let max_pixels = frame_memory_limit
         .min(ANIM_MEMORY_LIMIT)
         .min(128 * 1024 * 1024);
@@ -116,6 +121,7 @@ fn decoder_settings(width: u32, height: u32, frame_memory_limit: u64) -> Rav1dSe
         threads: 1,
         max_frame_delay: 1,
         frame_size_limit: u32::try_from(limit).unwrap_or(128 * 1024 * 1024),
+        memory_limit_bytes,
     }
 }
 
@@ -743,7 +749,45 @@ where
     pixel_buf.resize(needed, 0);
     let (coded_w, coded_h) = primary_coded_dimensions(&bytes).unwrap_or((width, height));
     let mut scratch = PlaneScratch::default();
-    let settings = decoder_settings(coded_w.max(width), coded_h.max(height), frame_memory_limit);
+    let total_cap = frame_memory_limit.min(ANIM_MEMORY_LIMIT);
+    let scratch_stride = (width as usize)
+        .checked_mul(out_channels)
+        .ok_or_else(|| decode_error(path, "AVIF stride overflow"))?
+        .max(64)
+        .next_multiple_of(8);
+    let scratch_estimate = u64::try_from(scratch_stride)
+        .unwrap_or(u64::MAX)
+        .checked_mul(u64::from(height))
+        .and_then(|v| v.checked_mul(5))
+        .ok_or_else(|| decode_error(path, "AVIF scratch budget overflow"))?;
+    let reserved_bytes = u64::try_from(bytes.len())
+        .unwrap_or(u64::MAX)
+        .checked_add(u64::try_from(pixel_buf.capacity()).unwrap_or(u64::MAX))
+        .and_then(|v| v.checked_add(scratch_estimate))
+        .ok_or_else(|| decode_error(path, "AVIF memory budget overflow"))?;
+    let remaining_bytes = total_cap.checked_sub(reserved_bytes).ok_or_else(|| {
+        decode_error(
+            path,
+            "AVIF input, output, and scratch buffers exceed the memory limit",
+        )
+    })?;
+    let per_decoder_budget = if has_alpha {
+        remaining_bytes / 2
+    } else {
+        remaining_bytes
+    };
+    if per_decoder_budget == 0 {
+        return Err(decode_error(
+            path,
+            "no memory budget remains for AV1 decoder",
+        ));
+    }
+    let settings = decoder_settings(
+        coded_w.max(width),
+        coded_h.max(height),
+        frame_memory_limit,
+        per_decoder_budget,
+    );
     let mut color_decoder = Rav1dDecoder::with_settings(settings.clone())
         .map_err(|err| decode_error(path, format!("failed to create AV1 decoder: {err}")))?;
     let mut alpha_decoder = if has_alpha {
