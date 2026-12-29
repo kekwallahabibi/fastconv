@@ -17,10 +17,13 @@
 //!   quantization, chroma-from-luma (`cfL`), loop-filter metadata, multi-group
 //!   (`256x256`) global coordinates, ANS/Huffman AC coding, and alpha extra
 //!   channels.
-//! - Still-image pipeline wiring and multi-frame animation follow in subsequent slices.
+//! - Still-image pipeline wiring (PR 4) and multi-frame animation encoding (PR 5):
+//!   `AnimationParams`, `AnimationFrame`, and `encode_animation` emitting
+//!   independent Modular or `VarDCT` frames.
 
 #![forbid(unsafe_code)]
 
+pub mod animation;
 pub mod api;
 pub mod error;
 
@@ -35,6 +38,9 @@ pub mod toc;
 pub mod vardct;
 pub mod vardct_math;
 
+pub use animation::{
+    AnimationFrame, AnimationParams, animation_min_working_bytes, encode_animation,
+};
 pub use api::{EncodeConfig, PixelFormat, Speed, distance_from_quality, validate_image_input};
 pub use error::{EncodeError, Result};
 pub use modular::{
