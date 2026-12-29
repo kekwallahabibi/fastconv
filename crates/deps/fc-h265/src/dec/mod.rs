@@ -15,10 +15,15 @@
 use std::fmt;
 
 pub mod cabac;
+pub mod ctu;
 pub mod dpb;
+pub mod intra;
+pub mod residual;
 pub mod slice;
 pub mod tables;
+pub mod transform;
 
+pub use ctu::Decoder;
 pub use dpb::{Dpb, DpbSlot, Frame, Picture, Plane};
 pub use slice::{
     NalUnitType, PredWeightTable, RefPicListEntry, RefPicLists, RefPicSet, SliceHeader, SliceType,
