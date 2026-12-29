@@ -481,8 +481,9 @@ impl Picture {
 /// `width × height` luma samples.
 #[derive(Debug, Clone)]
 pub struct Frame {
-    /// Backing coded picture (shared with the DPB while used as reference).
-    pub picture: Arc<Picture>,
+    /// Backing coded picture kept private so callers cannot detach it from
+    /// `Dpb::tracked` via `Arc::make_mut`.
+    picture: Arc<Picture>,
     /// Picture order count.
     pub poc: i32,
     /// Presentation timestamp inherited from the input access unit.
@@ -505,6 +506,12 @@ impl Frame {
             height,
             picture,
         }
+    }
+
+    /// Borrowed view of the backing coded picture.
+    #[must_use]
+    pub fn picture(&self) -> &Picture {
+        &self.picture
     }
 }
 

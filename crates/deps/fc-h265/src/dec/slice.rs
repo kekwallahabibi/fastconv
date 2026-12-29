@@ -1357,7 +1357,11 @@ fn derive_tile_boundaries(
     bd.push(0);
     if uniform || count == 1 {
         for i in 0..count {
-            let next = (i + 1) * extent / count;
+            let next = i
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(extent))
+                .ok_or(DecodeError::Overflow("tile boundary product"))?
+                / count;
             bd.push(next);
         }
     } else {
@@ -1406,5 +1410,19 @@ pub const fn ceil_log2(value: u32) -> u32 {
         0
     } else {
         32 - (value - 1).leading_zeros()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::derive_tile_boundaries;
+    use crate::dec::DecodeError;
+
+    #[test]
+    fn uniform_tile_boundaries_reject_product_overflow() {
+        assert_eq!(
+            derive_tile_boundaries(usize::MAX, 2, true, &[]).err(),
+            Some(DecodeError::Overflow("tile boundary product"))
+        );
     }
 }

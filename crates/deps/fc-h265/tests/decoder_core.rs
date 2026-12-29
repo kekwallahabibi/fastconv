@@ -492,6 +492,11 @@ fn dpb_charges_caller_retained_frames_and_budgeted_allocation() -> DecodeResult<
     dpb.insert_and_bump(pic0, false, 0, 4)?;
     let held = dpb.pop_frame();
     assert!(held.is_some());
+    // Callers access `&Picture` via accessor and clone handles without
+    // detaching the tracked `Weak<Picture>` via `Arc::make_mut`.
+    let held_clone = held.clone();
+    assert_eq!(held_clone.as_ref().map(|f| f.picture().poc), Some(0));
+    drop(held);
     assert!(dpb.slots().is_empty());
     assert_eq!(dpb.retained_bytes(), est);
     assert_eq!(
@@ -508,8 +513,8 @@ fn dpb_charges_caller_retained_frames_and_budgeted_allocation() -> DecodeResult<
         Err(DecodeError::MemoryLimitExceeded)
     );
 
-    // Dropping the caller-retained Frame releases the budget charge.
-    drop(held);
+    // Dropping the last caller-retained Frame handle releases the budget charge.
+    drop(held_clone);
     dpb.evict_unused();
     assert_eq!(dpb.retained_bytes(), 0);
     let pic1_ok = dpb.allocate_picture_from_sps(&sps, 1, Some(30))?;
