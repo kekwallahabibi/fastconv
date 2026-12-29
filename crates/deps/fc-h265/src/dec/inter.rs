@@ -665,57 +665,56 @@ fn derive_col_mv(
     let br_x = pu.xp + pu.pw;
     let br_y = pu.yp + pu.ph;
 
-    let col_pos = if br_x < pic.width && br_y < pic.height && (br_y / pu.ctb_size) == ctb_row {
-        Some((br_x & !15, br_y & !15))
-    } else {
-        None
-    };
-    let chosen = col_pos
-        .and_then(|(cx, cy)| col_pic.grid4_idx(cx, cy))
-        .filter(|&i| col_pic.pred_mode[i] == BlockPredMode::Inter)
-        .or_else(|| {
-            let cx = (pu.xp + pu.pw / 2) & !15;
-            let cy = (pu.yp + pu.ph / 2) & !15;
-            col_pic
-                .grid4_idx(cx, cy)
-                .filter(|&i| col_pic.pred_mode[i] == BlockPredMode::Inter)
-        })?;
-
-    let mf = col_pic.mv_field[chosen];
-    // Pick listCol per §8.5.3.2.8 eq. (8-167):
-    // - if only one list is used in col, use that list
-    // - if both lists are used and NoBackwardPredFlag == 1, use target_list
-    // - if both lists are used and NoBackwardPredFlag == 0, use list (collocated_from_l0_flag)
-    let pref_list = if mf.pred_flag[0] && mf.pred_flag[1] {
-        let all_past = ref_lists.l0.iter().all(|e| e.poc <= pic.poc)
-            && ref_lists.l1.iter().all(|e| e.poc <= pic.poc);
-        if all_past {
-            target_list
+    let try_pos = |cx: usize, cy: usize| -> Option<Mv> {
+        let chosen = col_pic
+            .grid4_idx(cx, cy)
+            .filter(|&i| col_pic.pred_mode[i] == BlockPredMode::Inter)?;
+        let mf = col_pic.mv_field[chosen];
+        // Pick listCol per §8.5.3.2.8 eq. (8-167):
+        // - if only one list is used in col, use that list
+        // - if both lists are used and NoBackwardPredFlag == 1, use target_list
+        // - if both lists are used and NoBackwardPredFlag == 0, use list (collocated_from_l0_flag)
+        let pref_list = if mf.pred_flag[0] && mf.pred_flag[1] {
+            let all_past = ref_lists.l0.iter().all(|e| e.poc <= pic.poc)
+                && ref_lists.l1.iter().all(|e| e.poc <= pic.poc);
+            if all_past {
+                target_list
+            } else {
+                usize::from(sh.collocated_from_l0)
+            }
+        } else if mf.pred_flag[0] {
+            0
+        } else if mf.pred_flag[1] {
+            1
         } else {
-            usize::from(sh.collocated_from_l0)
+            return None;
+        };
+        let col_ref_poc = mf.ref_poc[pref_list];
+        let col_ref_lt = mf.is_long_term[pref_list];
+        if col_ref_lt != target_lt {
+            return None;
         }
-    } else if mf.pred_flag[0] {
-        0
-    } else if mf.pred_flag[1] {
-        1
-    } else {
-        return None;
+        let mv = mf.mv[pref_list];
+        if col_ref_lt || (col_pic.poc.wrapping_sub(col_ref_poc) == pic.poc.wrapping_sub(target_poc))
+        {
+            return Some(mv);
+        }
+        let td = col_pic.poc.wrapping_sub(col_ref_poc).clamp(-128, 127);
+        let tb = pic.poc.wrapping_sub(target_poc).clamp(-128, 127);
+        if td == 0 {
+            return None;
+        }
+        Some(scale_mv(mv, td, tb))
     };
-    let col_ref_poc = mf.ref_poc[pref_list];
-    let col_ref_lt = mf.is_long_term[pref_list];
-    if col_ref_lt != target_lt {
-        return None;
-    }
-    let mv = mf.mv[pref_list];
-    if col_ref_lt || (col_pic.poc.wrapping_sub(col_ref_poc) == pic.poc.wrapping_sub(target_poc)) {
+
+    if br_x < pic.width
+        && br_y < pic.height
+        && (br_y / pu.ctb_size) == ctb_row
+        && let Some(mv) = try_pos(br_x & !15, br_y & !15)
+    {
         return Some(mv);
     }
-    let td = col_pic.poc.wrapping_sub(col_ref_poc).clamp(-128, 127);
-    let tb = pic.poc.wrapping_sub(target_poc).clamp(-128, 127);
-    if td == 0 {
-        return None;
-    }
-    Some(scale_mv(mv, td, tb))
+    try_pos((pu.xp + pu.pw / 2) & !15, (pu.yp + pu.ph / 2) & !15)
 }
 
 /// Scales a quarter-pel MV per ITU-T H.265 §8.5.3.2.8 eq. (8-140..8-144).
@@ -1434,6 +1433,64 @@ mod tests {
         assert_eq!(
             derive_merge_candidate(&pic, &sh, &ref_lists, pu, 1).ref_idx[0],
             2
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_tmvp_retries_center_when_br_ref_status_mismatches() -> DecodeResult<()> {
+        let pic = dummy_pic(5)?;
+        let mut col = dummy_pic(4)?;
+        let st_br = MvField {
+            ref_poc: [3, -1],
+            ref_idx: [0, -1],
+            mv: [Mv { x: 19, y: 0 }, Mv::default()],
+            pred_flag: [true, false],
+            is_long_term: [false, false],
+        };
+        let lt_ctr = MvField {
+            ref_poc: [1, -1],
+            ref_idx: [0, -1],
+            mv: [Mv { x: 4, y: 0 }, Mv::default()],
+            pred_flag: [true, false],
+            is_long_term: [true, false],
+        };
+        // Bottom-right (16, 0) uses short-term while target is long-term;
+        // center (0, 0) holds compatible long-term motion (4, 0).
+        stamp_neighbor(&mut col, 16, 0, st_br);
+        stamp_neighbor(&mut col, 0, 0, lt_ctr);
+        let ref_lists = RefPicLists {
+            l0: vec![RefPicListEntry {
+                poc: 1,
+                is_long_term: true,
+                pic: Arc::new(col),
+            }],
+            l1: Vec::new(),
+        };
+        let sh = SliceHeader {
+            slice_type: SliceType::P,
+            max_num_merge_cand: 5,
+            slice_temporal_mvp_enabled: true,
+            ..SliceHeader::default()
+        };
+        let pu = PuCtx {
+            cu_x0: 8,
+            cu_y0: 0,
+            cb_size: 8,
+            part_mode: PartMode::PNx2N,
+            part_idx: 0,
+            xp: 8,
+            yp: 0,
+            pw: 4,
+            ph: 8,
+            ctb_size: 64,
+            slice_id: 0,
+            tile_id: 0,
+            log2_par_merge: 3,
+        };
+        assert_eq!(
+            derive_merge_candidate(&pic, &sh, &ref_lists, pu, 0).mv[0],
+            Mv { x: 4, y: 0 }
         );
         Ok(())
     }

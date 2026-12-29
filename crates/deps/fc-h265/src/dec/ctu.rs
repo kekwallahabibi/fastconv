@@ -330,11 +330,15 @@ impl Decoder {
             let inter_scratch_bytes = max_inter_scratch_bytes(ctb_size)
                 .ok_or(DecodeError::Overflow("inter scratch overflow"))?;
             let init_slice_filter_bytes = size_of::<SliceFilterMeta>();
+            let ref_list_bytes = ref_lists
+                .byte_footprint()
+                .ok_or(DecodeError::Overflow("ref_lists bytes overflow"))?;
             let side_bytes = depth_bytes
                 .checked_mul(2)
                 .and_then(|v| v.checked_add(sao_scratch_bytes))
                 .and_then(|v| v.checked_add(inter_scratch_bytes))
                 .and_then(|v| v.checked_add(init_slice_filter_bytes))
+                .and_then(|v| v.checked_add(ref_list_bytes))
                 .ok_or(DecodeError::Overflow("CU side grid overflow"))?;
             let est_pic =
                 Picture::estimate_bytes(width, height, active_sps.chroma_format_idc, ctb_size)?;
@@ -429,11 +433,12 @@ impl Decoder {
                 validate_slice_supported(&sh)?;
                 sh.poc = pending.prev_header.poc;
                 if !sh.dependent_slice_segment {
-                    pending.ref_lists = build_ref_pic_lists(&sh, &pending.rps, &self.dpb)?;
-                    pending.curr_slice_id = sh.slice_segment_address;
-                    pending.prev_header = sh.clone();
-                    if pending.slice_filters.len() == pending.slice_filters.capacity() {
-                        let cap = pending.slice_filters.capacity();
+                    let new_ref_lists = build_ref_pic_lists(&sh, &pending.rps, &self.dpb)?;
+                    let new_ref_bytes = new_ref_lists
+                        .byte_footprint()
+                        .ok_or(DecodeError::Overflow("ref_lists bytes overflow"))?;
+                    let cap = pending.slice_filters.capacity();
+                    let grow_plan = if pending.slice_filters.len() == cap {
                         let grow = if cap == 0 {
                             1
                         } else if cap < 4096 {
@@ -444,20 +449,38 @@ impl Decoder {
                         let new_cap = cap
                             .checked_add(grow)
                             .ok_or(DecodeError::Overflow("slice_filters capacity overflow"))?;
-                        let total_pending = pending_bytes(pending, new_cap)?;
-                        let budget = self.dpb.memory_budget_bytes();
-                        let retained = self.dpb.retained_bytes();
-                        if budget
-                            .checked_sub(retained)
-                            .is_none_or(|rem| total_pending > rem)
-                        {
-                            return Err(DecodeError::MemoryLimitExceeded);
-                        }
+                        let old_filter_bytes = cap
+                            .checked_mul(size_of::<SliceFilterMeta>())
+                            .ok_or(DecodeError::Overflow("slice_filters bytes overflow"))?;
+                        Some((grow, new_cap, old_filter_bytes))
+                    } else {
+                        None
+                    };
+                    let (target_filter_cap, extra_old_filter_bytes) =
+                        grow_plan.map_or((cap, 0), |(_, new_cap, old_bytes)| (new_cap, old_bytes));
+                    let total_pending = pending_bytes(
+                        pending,
+                        target_filter_cap,
+                        extra_old_filter_bytes,
+                        new_ref_bytes,
+                    )?;
+                    let budget = self.dpb.memory_budget_bytes();
+                    let retained = self.dpb.retained_bytes();
+                    if budget
+                        .checked_sub(retained)
+                        .is_none_or(|rem| total_pending > rem)
+                    {
+                        return Err(DecodeError::MemoryLimitExceeded);
+                    }
+                    if let Some((grow, _, _)) = grow_plan {
                         pending
                             .slice_filters
                             .try_reserve_exact(grow)
                             .map_err(|_| DecodeError::Allocation("slice_filters"))?;
                     }
+                    pending.ref_lists = new_ref_lists;
+                    pending.curr_slice_id = sh.slice_segment_address;
+                    pending.prev_header = sh.clone();
                     pending
                         .slice_filters
                         .push(SliceFilterMeta::from_header(&sh));
@@ -754,10 +777,19 @@ impl Decoder {
     }
 }
 
-fn pending_bytes(pending: &PendingPic, filter_cap: usize) -> DecodeResult<usize> {
+fn pending_bytes(
+    pending: &PendingPic,
+    filter_cap: usize,
+    extra_old_filter_bytes: usize,
+    extra_new_ref_bytes: usize,
+) -> DecodeResult<usize> {
     let filter_bytes = filter_cap
         .checked_mul(size_of::<SliceFilterMeta>())
         .ok_or(DecodeError::Overflow("slice_filters bytes overflow"))?;
+    let cur_ref_bytes = pending
+        .ref_lists
+        .byte_footprint()
+        .ok_or(DecodeError::Overflow("ref_lists bytes overflow"))?;
     pending
         .pic
         .byte_footprint()
@@ -767,6 +799,9 @@ fn pending_bytes(pending: &PendingPic, filter_cap: usize) -> DecodeResult<usize>
         .and_then(|v| v.checked_add(pending.sao_scratch_bytes))
         .and_then(|v| v.checked_add(pending.inter_scratch_bytes))
         .and_then(|v| v.checked_add(filter_bytes))
+        .and_then(|v| v.checked_add(extra_old_filter_bytes))
+        .and_then(|v| v.checked_add(cur_ref_bytes))
+        .and_then(|v| v.checked_add(extra_new_ref_bytes))
         .ok_or(DecodeError::Overflow("pending picture bytes overflow"))
 }
 

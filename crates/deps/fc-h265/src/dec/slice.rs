@@ -1062,6 +1062,17 @@ pub struct RefPicLists {
     pub l1: Vec<RefPicListEntry>,
 }
 
+impl RefPicLists {
+    /// Retained heap bytes backing the `l0` and `l1` entry vectors.
+    #[must_use]
+    pub fn byte_footprint(&self) -> Option<usize> {
+        self.l0
+            .capacity()
+            .checked_add(self.l1.capacity())?
+            .checked_mul(size_of::<RefPicListEntry>())
+    }
+}
+
 /// Builds `RefPicList0` and `RefPicList1` (§8.3.4) from `rps` and `dpb`.
 ///
 /// # Errors
