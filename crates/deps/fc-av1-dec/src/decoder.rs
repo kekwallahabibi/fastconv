@@ -13,7 +13,7 @@ use crate::filters::{apply_cdef, apply_loop_filter, apply_loop_restoration, appl
 use crate::frame::{
     DecodedFrame, MiInfo, PlaneData, RefSlot, RestorationUnit, SavedMv, get_relative_dist,
 };
-use crate::grain::apply_film_grain;
+use crate::grain::{apply_film_grain, working_bytes as grain_working_bytes};
 use crate::managed::{Error, Frame, MatrixCoefficients, Result, Settings};
 use crate::mvs::{MotionField, motion_field_estimation};
 use crate::obu::{
@@ -204,26 +204,29 @@ impl CoreDecoder {
         u64::try_from(cap).unwrap_or(u64::MAX)
     }
 
-    fn grain_working_bytes(w: usize, h: usize, sub_x: u8, sub_y: u8, mono: bool) -> u64 {
-        let w_uv = if mono {
-            0
-        } else {
-            w.div_ceil(1_usize << sub_x)
-        };
-        let h_uv = if mono {
-            0
-        } else {
-            h.div_ceil(1_usize << sub_y)
-        };
-        let y_stripe = w.saturating_add(36).saturating_mul(34);
-        let uv_stripe = w_uv.saturating_add(36).saturating_mul(34_usize >> sub_y);
-        let y_img = w.saturating_mul(h);
-        let uv_img = if mono { 0 } else { w_uv.saturating_mul(h_uv) };
-        let total_i32 = y_img
-            .saturating_add(uv_img.saturating_mul(2))
-            .saturating_add(y_stripe.saturating_mul(2))
-            .saturating_add(uv_stripe.saturating_mul(4));
-        u64::try_from(total_i32.saturating_mul(std::mem::size_of::<i32>())).unwrap_or(u64::MAX)
+    fn existing_frame_grain_extra_bytes(
+        frame: &DecodedFrame,
+        sub_x: u8,
+        sub_y: u8,
+        mono: bool,
+    ) -> Result<u64> {
+        let (yw, yh, _) = frame.plane_dims(0);
+        let (uvw, uvh, _) = if mono { (0, 0, 0) } else { frame.plane_dims(1) };
+        let tmp_u16_bytes = u64::try_from(yw)
+            .unwrap_or(u64::MAX)
+            .saturating_mul(u64::try_from(yh).unwrap_or(u64::MAX))
+            .saturating_add(
+                u64::try_from(uvw)
+                    .unwrap_or(u64::MAX)
+                    .saturating_mul(u64::try_from(uvh).unwrap_or(u64::MAX))
+                    .saturating_mul(2),
+            )
+            .saturating_mul(u64::try_from(std::mem::size_of::<u16>()).unwrap_or(2));
+        let grain_bytes = grain_working_bytes(yw, yh, sub_x, sub_y, mono)?;
+        Ok(frame
+            .allocated_bytes()
+            .saturating_add(tmp_u16_bytes)
+            .saturating_add(grain_bytes))
     }
 
     fn check_budget(&self, extra_bytes: u64) -> Result<()> {
@@ -347,33 +350,12 @@ impl CoreDecoder {
             if let Some(frame_arc) = slot.frame {
                 if seq.film_grain_params_present && slot.film_grain.apply_grain {
                     let slot_planes = if slot.mono_chrome { 1 } else { 3 };
-                    let (yw, yh, _) = frame_arc.plane_dims(0);
-                    let (uvw, uvh, _) = if slot.mono_chrome {
-                        (0, 0, 0)
-                    } else {
-                        frame_arc.plane_dims(1)
-                    };
-                    let tmp_u16_bytes = u64::try_from(yw)
-                        .unwrap_or(u64::MAX)
-                        .saturating_mul(u64::try_from(yh).unwrap_or(u64::MAX))
-                        .saturating_add(
-                            u64::try_from(uvw)
-                                .unwrap_or(u64::MAX)
-                                .saturating_mul(u64::try_from(uvh).unwrap_or(u64::MAX))
-                                .saturating_mul(2),
-                        )
-                        .saturating_mul(u64::try_from(std::mem::size_of::<u16>()).unwrap_or(2));
-                    let grain_bytes = Self::grain_working_bytes(
-                        yw,
-                        yh,
+                    let grain_extra = Self::existing_frame_grain_extra_bytes(
+                        &frame_arc,
                         slot.subsampling_x,
                         slot.subsampling_y,
                         slot.mono_chrome,
-                    );
-                    let grain_extra = frame_arc
-                        .allocated_bytes()
-                        .saturating_add(tmp_u16_bytes)
-                        .saturating_add(grain_bytes);
+                    )?;
                     self.check_budget(grain_extra)?;
                     let mut frame = frame_arc.try_clone()?;
                     let dw = frame.width as usize;
@@ -970,13 +952,13 @@ impl CoreDecoder {
         // 5. Film grain (applied only on displayed output, never ref frames!)
         if hdr.show_frame {
             if hdr.film_grain.apply_grain {
-                let grain_bytes = Self::grain_working_bytes(
+                let grain_bytes = grain_working_bytes(
                     display_w as usize,
                     display_h as usize,
                     seq.subsampling_x,
                     seq.subsampling_y,
                     seq.mono_chrome,
-                );
+                )?;
                 self.check_budget(
                     Self::planes_capacity_bytes(&planes)
                         .saturating_add(ref_frame_arc.allocated_bytes())
@@ -1060,13 +1042,20 @@ mod tests {
         assert_eq!(mf_est, Some(mf.allocated_bytes()));
         assert!(mf.allocated_bytes() > 0);
 
-        // Film grain scratch estimate must cover noise_img AND both stripe buffer triples.
-        let img_only_i32 = 64 * 64 + 2 * (32 * 32);
-        let stripe_i32 = 2 * (64 + 36) * 34 + 4 * (32 + 36) * 17;
+        // Film grain scratch estimate must cover grain templates, noise_img, and stripes.
+        let color_i32 =
+            3 * 73 * 82 + 64 * 64 + 2 * (32 * 32) + 2 * (64 + 36) * 34 + 4 * (32 + 36) * 17;
         assert_eq!(
-            CoreDecoder::grain_working_bytes(64, 64, 1, 1, false),
-            u64::try_from((img_only_i32 + stripe_i32) * std::mem::size_of::<i32>()).unwrap_or(0)
+            grain_working_bytes(64, 64, 1, 1, false)?,
+            u64::try_from(color_i32 * std::mem::size_of::<i32>()).unwrap_or(0)
         );
+        let mono_frame = DecodedFrame::try_new(64, 64, 64, 64, 1, 1, true, 8, color)?;
+        let mono_extra = CoreDecoder::existing_frame_grain_extra_bytes(&mono_frame, 1, 1, true)?;
+        let mono_expected = mono_frame
+            .allocated_bytes()
+            .saturating_add(64 * 64 * 2)
+            .saturating_add(grain_working_bytes(64, 64, 1, 1, true)?);
+        assert_eq!(mono_extra, mono_expected);
         Ok(())
     }
 }

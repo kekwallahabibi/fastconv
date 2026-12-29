@@ -63,6 +63,56 @@ fn scale_lut(lut: &[u8; 256], index: i32, bit_depth: u8) -> i32 {
     start + round2_i32((end - start) * rem, shift)
 }
 
+/// Exact heap bytes allocated by [`apply_film_grain`] (templates, stripe
+/// buffers, and full-frame noise image).
+pub(crate) fn working_bytes(w: usize, h: usize, sub_x: u8, sub_y: u8, mono: bool) -> Result<u64> {
+    let templates_i32 = if mono {
+        73_usize * 82
+    } else {
+        3 * 73_usize * 82
+    };
+    let w_uv = if mono {
+        0
+    } else {
+        w.div_ceil(1_usize << sub_x)
+    };
+    let h_uv = if mono {
+        0
+    } else {
+        h.div_ceil(1_usize << sub_y)
+    };
+    let y_stripe = w
+        .checked_add(36)
+        .and_then(|s| s.checked_mul(34))
+        .ok_or_else(|| Error::limit("film grain luma stripe overflow"))?;
+    let uv_stripe = if mono {
+        0
+    } else {
+        w_uv.checked_add(36)
+            .and_then(|s| s.checked_mul(34_usize >> sub_y))
+            .ok_or_else(|| Error::limit("film grain chroma stripe overflow"))?
+    };
+    let y_img = h
+        .checked_mul(w)
+        .ok_or_else(|| Error::limit("film grain luma buffer overflow"))?;
+    let uv_img = if mono {
+        0
+    } else {
+        h_uv.checked_mul(w_uv)
+            .ok_or_else(|| Error::limit("film grain chroma buffer overflow"))?
+    };
+    let total_i32 = templates_i32
+        .checked_add(y_img)
+        .and_then(|s| s.checked_add(uv_img.checked_mul(2)?))
+        .and_then(|s| s.checked_add(y_stripe.checked_mul(2)?))
+        .and_then(|s| s.checked_add(uv_stripe.checked_mul(4)?))
+        .ok_or_else(|| Error::limit("film grain byte budget overflow"))?;
+    let bytes = total_i32
+        .checked_mul(std::mem::size_of::<i32>())
+        .ok_or_else(|| Error::limit("film grain byte budget overflow"))?;
+    u64::try_from(bytes).map_err(|_| Error::limit("film grain byte budget overflow"))
+}
+
 /// Applies film grain synthesis in-place to the output display planes (Section 7.18).
 #[allow(
     clippy::too_many_arguments,
@@ -90,6 +140,10 @@ pub(crate) fn apply_film_grain(
     let ar_lag = usize::from(fg.ar_coeff_lag);
     let ar_shift = fg.ar_coeff_shift_minus_6 + 6;
     let mono = num_planes == 1;
+    let grain_bytes = working_bytes(w, h, sub_x, sub_y, mono)?;
+    if grain_bytes > MAX_FRAME_BUFFER_BYTES {
+        return Err(Error::limit("film grain scratch exceeds 1 GiB cap"));
+    }
 
     // Luma grain (82 x 73)
     let mut seed = fg.grain_seed;
@@ -127,8 +181,16 @@ pub(crate) fn apply_film_grain(
     // Chroma grain (chromaW x chromaH)
     let cw = if sub_x != 0 { 44_usize } else { 82_usize };
     let ch = if sub_y != 0 { 38_usize } else { 73_usize };
-    let mut cb_grain = alloc_i32_zeroed(73 * 82)?;
-    let mut cr_grain = alloc_i32_zeroed(73 * 82)?;
+    let mut cb_grain = if mono {
+        Vec::new()
+    } else {
+        alloc_i32_zeroed(73 * 82)?
+    };
+    let mut cr_grain = if mono {
+        Vec::new()
+    } else {
+        alloc_i32_zeroed(73 * 82)?
+    };
     let do_cb = !mono && (fg.num_cb_points > 0 || fg.chroma_scaling_from_luma);
     let do_cr = !mono && (fg.num_cr_points > 0 || fg.chroma_scaling_from_luma);
     if !mono {
@@ -221,18 +283,29 @@ pub(crate) fn apply_film_grain(
     };
 
     // Build noise stripes with horizontal + vertical overlap blending (Section 7.18.3.5)
-    let w_uv = (w + usize::from(sub_x)) >> sub_x;
-    let h_uv = (h + usize::from(sub_y)) >> sub_y;
+    let w_uv = if mono {
+        0
+    } else {
+        w.div_ceil(1_usize << sub_x)
+    };
+    let h_uv = if mono {
+        0
+    } else {
+        h.div_ceil(1_usize << sub_y)
+    };
     let pw_arr = [w, w_uv, w_uv];
     let ph_arr = [h, h_uv, h_uv];
     let y_stripe_len = w
         .checked_add(36)
         .and_then(|s| s.checked_mul(34))
         .ok_or_else(|| Error::limit("film grain luma stripe overflow"))?;
-    let uv_stripe_len = w_uv
-        .checked_add(36)
-        .and_then(|s| s.checked_mul(34_usize >> sub_y))
-        .ok_or_else(|| Error::limit("film grain chroma stripe overflow"))?;
+    let uv_stripe_len = if mono {
+        0
+    } else {
+        w_uv.checked_add(36)
+            .and_then(|s| s.checked_mul(34_usize >> sub_y))
+            .ok_or_else(|| Error::limit("film grain chroma stripe overflow"))?
+    };
     let y_img_len = h
         .checked_mul(w)
         .ok_or_else(|| Error::limit("film grain luma buffer overflow"))?;
@@ -242,17 +315,6 @@ pub(crate) fn apply_film_grain(
         h_uv.checked_mul(w_uv)
             .ok_or_else(|| Error::limit("film grain chroma buffer overflow"))?
     };
-    let grain_bytes = y_img_len
-        .checked_add(
-            uv_img_len
-                .checked_mul(2)
-                .ok_or_else(|| Error::limit("film grain chroma total overflow"))?,
-        )
-        .and_then(|s| s.checked_mul(std::mem::size_of::<i32>()))
-        .ok_or_else(|| Error::limit("film grain byte budget overflow"))?;
-    if u64::try_from(grain_bytes).unwrap_or(u64::MAX) > MAX_FRAME_BUFFER_BYTES {
-        return Err(Error::limit("film grain scratch exceeds 1 GiB cap"));
-    }
     let mut noise_stripe_prev: [Vec<i32>; 3] = [
         alloc_i32_zeroed(y_stripe_len)?,
         alloc_i32_zeroed(uv_stripe_len)?,
@@ -445,4 +507,74 @@ pub(crate) fn apply_film_grain(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_fg() -> FilmGrainParams {
+        let mut fg = FilmGrainParams {
+            apply_grain: true,
+            num_y_points: 2,
+            ..FilmGrainParams::default()
+        };
+        fg.point_y_value[0] = 0;
+        fg.point_y_value[1] = 255;
+        fg.point_y_scaling[0] = 64;
+        fg.point_y_scaling[1] = 64;
+        fg
+    }
+
+    #[test]
+    fn monochrome_grain_matches_budget_and_runs_without_chroma_alloc() -> Result<()> {
+        let color_i32 =
+            3 * 73 * 82 + 64 * 64 + 2 * (32 * 32) + 2 * (64 + 36) * 34 + 4 * (32 + 36) * 17;
+        assert_eq!(
+            working_bytes(64, 64, 1, 1, false)?,
+            u64::try_from(color_i32 * std::mem::size_of::<i32>()).unwrap_or(0)
+        );
+        let mono_i32 = 73 * 82 + 64 * 64 + 2 * (64 + 36) * 34;
+        assert_eq!(
+            working_bytes(64, 64, 1, 1, true)?,
+            u64::try_from(mono_i32 * std::mem::size_of::<i32>()).unwrap_or(0)
+        );
+        let mut planes = [vec![128_u16; 64 * 64], Vec::new(), Vec::new()];
+        apply_film_grain(
+            &mut planes,
+            [64, 0, 0],
+            64,
+            64,
+            1,
+            1,
+            1,
+            8,
+            false,
+            &sample_fg(),
+        )?;
+        assert_eq!(planes[0].len(), 64 * 64);
+        assert!(planes[1].is_empty() && planes[2].is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn apply_film_grain_rejects_over_budget_before_allocating() -> Result<()> {
+        // 16384 * 16384 * 4 = 1 GiB for luma noise_img alone; templates + stripes push over cap.
+        assert!(working_bytes(16_384, 16_384, 1, 1, true)? > MAX_FRAME_BUFFER_BYTES);
+        let mut planes = [Vec::new(), Vec::new(), Vec::new()];
+        let res = apply_film_grain(
+            &mut planes,
+            [0, 0, 0],
+            16_384,
+            16_384,
+            1,
+            1,
+            1,
+            8,
+            false,
+            &sample_fg(),
+        );
+        assert!(matches!(res, Err(Error::ResourceLimit(_))));
+        Ok(())
+    }
 }
