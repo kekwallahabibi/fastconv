@@ -250,6 +250,17 @@ impl Decoder {
                     "only matching 8-bit or 10-bit HEVC is supported",
                 ));
             }
+            if active_sps.rext.implicit_rdpcm
+                || active_sps.rext.explicit_rdpcm
+                || active_sps.rext.transform_skip_rotation
+                || active_sps.rext.transform_skip_context
+                || active_sps.rext.extended_precision_processing
+                || active_sps.rext.cabac_bypass_alignment
+            {
+                return Err(DecodeError::Unsupported(
+                    "unsupported SPS range-extension coding tool",
+                ));
+            }
 
             let mut sh = parse_slice_header(rbsp, nh, &active_sps, &pic_pps, None)?;
             if sh.slice_type != SliceType::I {
@@ -422,17 +433,23 @@ impl Decoder {
         let slice_data = rbsp
             .get(sh.data_byte_offset..)
             .ok_or(DecodeError::Truncated("slice data offset past RBSP"))?;
-        let rbsp_ep_offsets = if sh.entry_point_offsets.is_empty() {
-            Vec::new()
+        let mut ep_cursor = if sh.entry_point_offsets.is_empty() {
+            None
         } else {
-            translate_entry_point_offsets(
-                raw_payload,
-                sh.data_byte_offset,
-                &sh.entry_point_offsets,
-            )?
+            Some(EntryPointCursor::new(raw_payload, sh.data_byte_offset)?)
         };
-        let mut ep_idx = 0_usize;
-        let mut cabac = CabacDecoder::new(slice_data)?;
+        let mut breaks_seen = 0_usize;
+        let mut sub_end = if let (Some(cursor), Some(&raw_len)) =
+            (ep_cursor.as_mut(), sh.entry_point_offsets.first())
+        {
+            cursor.advance(raw_len)?
+        } else {
+            slice_data.len()
+        };
+        let first_substream = slice_data
+            .get(..sub_end)
+            .ok_or(DecodeError::Truncated("substream past RBSP"))?;
+        let mut cabac = CabacDecoder::new(first_substream)?;
 
         let start_rs = usize::try_from(sh.slice_segment_address)
             .map_err(|_| DecodeError::Overflow("slice_segment_address"))?;
@@ -553,12 +570,23 @@ impl Decoder {
                 let tile_break = next_tile != tile_id;
                 let wpp_row_break = wpp_enabled && next_rs.is_multiple_of(pic_w_ctbs);
                 if tile_break || wpp_row_break {
-                    let substream_start = *rbsp_ep_offsets
-                        .get(ep_idx)
-                        .ok_or(DecodeError::Truncated("missing entry point offset"))?;
-                    ep_idx += 1;
+                    if cabac.decode_terminate()? == 0 {
+                        return Err(DecodeError::Invalid("missing end_of_subset_one_bit"));
+                    }
+                    if breaks_seen >= sh.entry_point_offsets.len() {
+                        return Err(DecodeError::Truncated("missing entry point offset"));
+                    }
+                    breaks_seen += 1;
+                    let sub_start = sub_end;
+                    sub_end = if let (Some(cursor), Some(&raw_len)) =
+                        (ep_cursor.as_mut(), sh.entry_point_offsets.get(breaks_seen))
+                    {
+                        cursor.advance(raw_len)?
+                    } else {
+                        slice_data.len()
+                    };
                     let next_data = slice_data
-                        .get(substream_start..)
+                        .get(sub_start..sub_end)
                         .ok_or(DecodeError::Truncated("substream past RBSP"))?;
                     cabac = CabacDecoder::new(next_data)?;
                     if tile_break {
@@ -624,61 +652,64 @@ fn wpp_top_right_available(
             })
 }
 
-/// Translates raw NAL `entry_point_offset` lengths (measured with
-/// emulation-prevention bytes intact) into cumulative RBSP byte offsets
-/// relative to `data_byte_offset`.
-fn translate_entry_point_offsets(
-    raw_payload: &[u8],
+/// Zero-allocation cursor translating raw NAL `entry_point_offset` lengths
+/// (measured with emulation-prevention bytes intact) into cumulative RBSP byte
+/// offsets relative to `data_byte_offset`.
+struct EntryPointCursor<'a> {
+    raw_payload: &'a [u8],
     data_byte_offset: usize,
-    raw_offsets: &[usize],
-) -> DecodeResult<Vec<usize>> {
-    let mut raw_idx = 0_usize;
-    let mut rbsp_idx = 0_usize;
-    let mut zeros = 0_u8;
-    while rbsp_idx < data_byte_offset {
-        let &byte = raw_payload
-            .get(raw_idx)
-            .ok_or(DecodeError::Truncated("slice header past NAL"))?;
-        raw_idx += 1;
-        if zeros >= 2 && byte == 0x03 {
-            zeros = 0;
-            continue;
+    raw_idx: usize,
+    rbsp_idx: usize,
+    zeros: u8,
+}
+
+impl<'a> EntryPointCursor<'a> {
+    fn new(raw_payload: &'a [u8], data_byte_offset: usize) -> DecodeResult<Self> {
+        let mut cursor = Self {
+            raw_payload,
+            data_byte_offset,
+            raw_idx: 0,
+            rbsp_idx: 0,
+            zeros: 0,
+        };
+        while cursor.rbsp_idx < data_byte_offset {
+            let &byte = cursor
+                .raw_payload
+                .get(cursor.raw_idx)
+                .ok_or(DecodeError::Truncated("slice header past NAL"))?;
+            cursor.consume_byte(byte);
         }
-        rbsp_idx += 1;
-        zeros = if byte == 0 {
-            zeros.saturating_add(1)
+        Ok(cursor)
+    }
+
+    fn advance(&mut self, ep_len: usize) -> DecodeResult<usize> {
+        let end_raw = self
+            .raw_idx
+            .checked_add(ep_len)
+            .ok_or(DecodeError::Overflow("substream offset"))?;
+        if end_raw > self.raw_payload.len() {
+            return Err(DecodeError::Truncated("substream past NAL"));
+        }
+        while self.raw_idx < end_raw {
+            let byte = self.raw_payload[self.raw_idx];
+            self.consume_byte(byte);
+        }
+        Ok(self.rbsp_idx - self.data_byte_offset)
+    }
+
+    fn consume_byte(&mut self, byte: u8) {
+        self.raw_idx += 1;
+        if self.zeros >= 2 && byte == 0x03 {
+            self.zeros = 0;
+            return;
+        }
+        self.rbsp_idx += 1;
+        self.zeros = if byte == 0 {
+            self.zeros.saturating_add(1)
         } else {
             0
         };
     }
-    let mut rbsp_offsets = Vec::new();
-    rbsp_offsets
-        .try_reserve_exact(raw_offsets.len())
-        .map_err(|_| DecodeError::Allocation("RBSP entry point offsets"))?;
-    for &ep_len in raw_offsets {
-        let end_raw = raw_idx
-            .checked_add(ep_len)
-            .ok_or(DecodeError::Overflow("substream offset"))?;
-        if end_raw > raw_payload.len() {
-            return Err(DecodeError::Truncated("substream past NAL"));
-        }
-        while raw_idx < end_raw {
-            let byte = raw_payload[raw_idx];
-            raw_idx += 1;
-            if zeros >= 2 && byte == 0x03 {
-                zeros = 0;
-                continue;
-            }
-            rbsp_idx += 1;
-            zeros = if byte == 0 {
-                zeros.saturating_add(1)
-            } else {
-                0
-            };
-        }
-        rbsp_offsets.push(rbsp_idx - data_byte_offset);
-    }
-    Ok(rbsp_offsets)
 }
 
 struct SliceDecodeState {
@@ -838,6 +869,13 @@ fn decode_intra_cu(
         false
     };
 
+    let qg_log2 = sps.log2_ctb_size.saturating_sub(pps.diff_cu_qp_delta_depth);
+    let at_qg_boundary =
+        x0.is_multiple_of(1_usize << qg_log2) && y0.is_multiple_of(1_usize << qg_log2);
+    if pps.cu_qp_delta_enabled && at_qg_boundary {
+        st.qp_y = derive_qpy(st.qg_qp_y_pred, 0, sps.qp_bd_offset_y);
+    }
+
     if !is_nxn
         && sps.pcm_enabled
         && log2_cb_size >= sps.log2_min_pcm_cb_size
@@ -845,6 +883,7 @@ fn decode_intra_cu(
     {
         let pcm_flag = cabac.decode_terminate()? != 0;
         if pcm_flag {
+            st.qp_y_prev = st.qp_y;
             return decode_pcm_cu(cabac, sps, pic, cu_depth, st, x0, y0, cb_size, cqt_depth);
         }
     }
@@ -889,15 +928,6 @@ fn decode_intra_cu(
     let chroma_mode = derive_chroma_intra_mode(chroma_syntax, luma_modes[0]);
 
     let max_trafo_depth = sps.max_transform_hierarchy_depth_intra + u8::from(is_nxn);
-    // Reset per-CU QP at quantization group boundaries using the group's fixed
-    // predictor captured in decode_coding_quadtree.
-    let qg_log2 = sps.log2_ctb_size.saturating_sub(pps.diff_cu_qp_delta_depth);
-    let at_qg_boundary =
-        x0.is_multiple_of(1_usize << qg_log2) && y0.is_multiple_of(1_usize << qg_log2);
-    if pps.cu_qp_delta_enabled && at_qg_boundary {
-        st.qp_y = derive_qpy(st.qg_qp_y_pred, 0, sps.qp_bd_offset_y);
-    }
-
     let mut tu_ctx = TuDecodeCtx {
         is_nxn,
         max_trafo_depth,
@@ -1042,7 +1072,8 @@ fn decode_pcm_cu(
         }
     }
 
-    // Mark PCM cells as decoded, intra DC mode (per §8.4.2), QP 0.
+    // Mark PCM cells as decoded, intra DC mode (per §8.4.2), preserving active QpY.
+    let qp_i8 = i8::try_from(st.qp_y.clamp(-128, 127)).unwrap_or(26);
     for by in (y0..y0 + cb_size).step_by(4) {
         for bx in (x0..x0 + cb_size).step_by(4) {
             if let Some(idx) = pic.grid4_idx(bx, by) {
@@ -1050,7 +1081,7 @@ fn decode_pcm_cu(
                 pic.intra_mode_y[idx] = MODE_DC;
                 pic.deblock[idx].slice_addr = st.slice_id;
                 pic.deblock[idx].tile_id = st.tile_id;
-                pic.deblock[idx].qp_y = 0;
+                pic.deblock[idx].qp_y = qp_i8;
                 pic.deblock[idx].set(DBF_DECODED | DBF_MODE_VALID);
                 if sps.pcm_loop_filter_disabled {
                     pic.deblock[idx].set(DBF_NO_LOOP_FILTER);
@@ -1418,20 +1449,22 @@ fn predict_qpy(pic: &Picture, x_qg: usize, y_qg: usize, ctb_size: usize, qp_y_pr
 
 #[cfg(test)]
 mod tests {
-    use super::{Decoder, translate_entry_point_offsets};
+    use super::{Decoder, EntryPointCursor};
     use crate::dec::DecodeError;
     use crate::nal::annex_b_nalus;
 
     #[test]
-    fn entry_point_offsets_skip_emulation_prevention_bytes() {
+    fn entry_point_offsets_skip_emulation_prevention_bytes() -> crate::dec::DecodeResult<()> {
         // Header: 00 00 03 01 (RBSP len 3: 00 00 01), then
         // substream 0 (raw len 5): 00 00 03 02 aa (RBSP len 4: 00 00 02 aa), then
         // substream 1 (raw len 4): 00 00 03 00 (RBSP len 3: 00 00 00).
         let raw = [
             0x00, 0x00, 0x03, 0x01, 0x00, 0x00, 0x03, 0x02, 0xaa, 0x00, 0x00, 0x03, 0x00,
         ];
-        let mapped = translate_entry_point_offsets(&raw, 3, &[5, 4]);
-        assert_eq!(mapped, Ok(vec![4, 7]));
+        let mut cursor = EntryPointCursor::new(&raw, 3)?;
+        assert_eq!(cursor.advance(5), Ok(4));
+        assert_eq!(cursor.advance(4), Ok(7));
+        Ok(())
     }
 
     #[test]

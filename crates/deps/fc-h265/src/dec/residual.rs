@@ -107,9 +107,9 @@ pub fn decode_residual_coding(
     let rice_idx =
         usize::from(transform_skip || rc.transquant_bypass) * 2 + usize::from(rc.c_idx != 0);
     let use_persistent_rice = sps.rext.persistent_rice_adaptation;
-    let mut init_rice_updated = false;
 
     for i in (0..=last_sb_idx).rev() {
+        let mut init_rice_updated = false;
         let mut rice_param = if use_persistent_rice {
             (ctxs.stat_coeff[rice_idx] / 4).min(15)
         } else {
