@@ -66,6 +66,7 @@ fc-avif-parse = { path = "crates/deps/fc-avif-parse" }
 fc-yuv = { path = "crates/deps/fc-yuv" }
 fc-alac = { path = "crates/deps/fc-alac" }
 fc-jxl-dec = { path = "crates/deps/fc-jxl-dec" }
+fc-jxl-enc = { path = "crates/deps/fc-jxl-enc" }
 # Pure-Rust HEIC/HEIF encoder (`MIT OR Apache-2.0`, MSRV 1.88, `#![forbid(unsafe_code)]`).
 # `default-features = false` keeps the optional `image` crate and the new `avif`
 # default feature (`heifer-av1-dec`) out of the dependency tree.
@@ -82,9 +83,6 @@ fc-vp9 = { path = "crates/deps/fc-vp9", default-features = false }
 # LicenseRef-Imazen-Commercial). Drop the default rate-control/butteraugli loops;
 # `std` + `parallel` are all the animation path needs.
 jxl-encoder = { version = "0.3.4", default-features = false, features = ["std", "parallel"] }
-# `jixel` is the pure-Rust JPEG XL encoder used for JXL output.
-# It is dual-licensed BSD-3-Clause OR Apache-2.0.
-jixel = { version = "0.5.14", default-features = false, features = ["avx", "sse", "neon"] }
 nvidia-video-codec-sdk = "0.4"
 fc-ogg = { path = "crates/deps/fc-ogg" }
 fc-vorbis = { path = "crates/deps/fc-vorbis" }
@@ -178,8 +176,6 @@ opt-level = 3
 [profile.release-mobile.package.fc-jxl-enc]
 opt-level = 3
 [profile.release-mobile.package.jxl-encoder]
-opt-level = 3
-[profile.release-mobile.package.jixel]
 opt-level = 3
 [profile.release-mobile.package.fc-tiff]
 opt-level = 3

@@ -572,6 +572,7 @@ fn write_vardct_global_tree_structure(
     };
     let sync_res = budget.sync_bw(bw, bw_charged, "VarDCT global tree buffer");
     budget.release(peak);
+    budget.clamp_bw(bw, out_limit, *bw_charged);
     res?;
     sync_res
 }
@@ -692,6 +693,7 @@ impl PreparedStream {
         };
         let sync_res = budget.sync_bw(bw, bw_charged, "VarDCT section buffer");
         budget.release(scratch);
+        budget.clamp_bw(bw, out_limit, *bw_charged);
         match res {
             Ok(stream) => {
                 if let Err(err) = sync_res {
@@ -731,6 +733,7 @@ impl PreparedStream {
                 let res = a.write_tokens(tokens, bw);
                 let sync_res = budget.sync_bw(bw, bw_charged, "VarDCT section buffer");
                 budget.release(scratch);
+                budget.clamp_bw(bw, out_limit, *bw_charged);
                 res?;
                 sync_res
             }
@@ -1408,6 +1411,7 @@ pub fn encode_vardct_with_options(
         budget.release_vec(lf_meta_counts);
         drop(mod_stream);
         budget.release(mod_table_bytes);
+        budget.clamp_bw(&mut sec, config.max_output_bytes, sec_charged);
         // HfGlobal
         sec.write_bool(true); // dequant all_default
         // num_histograms = 1 -> 0 bits for single group
@@ -1437,6 +1441,7 @@ pub fn encode_vardct_with_options(
         budget.release_vec(ac_uint_cfgs);
         drop(ac_stream);
         budget.release(ac_table_bytes);
+        budget.clamp_bw(&mut sec, config.max_output_bytes, sec_charged);
         let (sec_bytes, _) = budget.finalize_bw(sec, sec_charged, "VarDCT section buffer")?;
         budget.clamp_bw(&mut out, config.max_output_bytes, out_charged);
         write_toc(&mut out, &[sec_bytes.len()])?;
@@ -1473,6 +1478,11 @@ pub fn encode_vardct_with_options(
         &mut budget,
     )?;
     budget.release_vec(mod_token_slices);
+    budget.clamp_bw(
+        &mut lf_global_bw,
+        config.max_output_bytes,
+        lf_global_charged,
+    );
     if has_alpha {
         local_mod_hdr.write(&mut lf_global_bw)?;
     }
@@ -1543,6 +1553,7 @@ pub fn encode_vardct_with_options(
     budget.release_vec(ac_token_slices);
     budget.release_vec(ac_ctx_map);
     budget.release_vec(ac_uint_cfgs);
+    budget.clamp_bw(&mut hf_global_bw, hf_global_limit, hf_global_charged);
     let (hf_global_bytes, _) =
         budget.finalize_bw(hf_global_bw, hf_global_charged, "HfGlobal section")?;
     used = used
@@ -1602,4 +1613,184 @@ pub fn encode_vardct_with_options(
     let (encoded, encoded_cap) = budget.finalize_bw(out, out_charged, "output bitstream")?;
     budget.release(encoded_cap);
     Ok(encoded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_header_multi_rejects_overlap_peak_and_restores_clamp_after_release() -> Result<()> {
+        let tokens = [
+            Token {
+                context: 0,
+                value: 0,
+            },
+            Token {
+                context: 0,
+                value: 1,
+            },
+            Token {
+                context: 0,
+                value: 2,
+            },
+            Token {
+                context: 0,
+                value: 3,
+            },
+        ];
+        let ctx_map = [0u8];
+        let uint_cfgs = [HybridUintConfig::default()];
+        let (retained, scratch) = entropy_header_bytes(true, uint_cfgs.len())?;
+        let out_limit = 64 * 1024;
+
+        // First measure actual section buffer capacity after writing the header.
+        let mut measure_bw = BitWriter::new(out_limit);
+        let mut measure_charged = 0usize;
+        let mut measure_budget = WorkingBudget::new(out_limit);
+        let _measured = PreparedStream::write_header_multi(
+            true,
+            &[&tokens],
+            1,
+            &ctx_map,
+            &uint_cfgs,
+            &mut measure_bw,
+            &mut measure_charged,
+            out_limit,
+            &mut measure_budget,
+        )?;
+        let header_bw_cap = measure_bw.capacity();
+        assert!(header_bw_cap > 0);
+
+        // Overlap-peak test: section buffer and entropy table+scratch each fit
+        // individually, yet their combined peak exceeds `max_working_bytes`.
+        let prefill_bytes = 256usize;
+        let peak_need = prefill_bytes + retained + scratch;
+        let overlap_limit = peak_need - 1;
+        assert!(prefill_bytes <= overlap_limit);
+        assert!(retained + scratch <= overlap_limit);
+        let mut overlap_bw = BitWriter::new(out_limit);
+        let prefill = vec![0u8; prefill_bytes];
+        overlap_bw.append_aligned_bytes(&prefill);
+        let mut overlap_charged = 0usize;
+        let mut overlap_budget = WorkingBudget::new(overlap_limit);
+        let overlap_res = PreparedStream::write_header_multi(
+            true,
+            &[&tokens],
+            1,
+            &ctx_map,
+            &uint_cfgs,
+            &mut overlap_bw,
+            &mut overlap_charged,
+            out_limit,
+            &mut overlap_budget,
+        );
+        assert!(matches!(overlap_res, Err(EncodeError::LimitExceeded(_))));
+
+        // Exact post-release clamp test: leave exact room for `header_bw_cap +
+        // retained + scratch` during the call, then grow `bw` to use the
+        // headroom freed when `scratch` is released (without clamp restoration,
+        // `bw` stays shrunk by `scratch` and fails at the boundary).
+        let exact_limit = header_bw_cap + retained + scratch;
+        let mut bw = BitWriter::new(out_limit);
+        let mut bw_charged = 0usize;
+        let mut budget = WorkingBudget::new(exact_limit);
+        let (stream, mod_retained) = PreparedStream::write_header_multi(
+            true,
+            &[&tokens],
+            1,
+            &ctx_map,
+            &uint_cfgs,
+            &mut bw,
+            &mut bw_charged,
+            out_limit,
+            &mut budget,
+        )?;
+        assert_eq!(mod_retained, retained);
+        // After scratch release, remaining headroom exceeds `scratch`.
+        let headroom = budget.remaining();
+        assert!(headroom >= scratch && headroom > 1);
+        let extra = vec![0u8; headroom];
+        bw.append_aligned_bytes(&extra);
+        bw.check()?;
+        drop(stream);
+        Ok(())
+    }
+
+    #[test]
+    fn write_tokens_ans_restores_clamp_after_scratch_release() -> Result<()> {
+        let tokens: Vec<Token> = (0..64)
+            .map(|i| Token {
+                context: 0,
+                value: i % 5,
+            })
+            .collect();
+        let ctx_map = [0u8];
+        let uint_cfgs = [HybridUintConfig::default()];
+        let (retained, scratch) = entropy_header_bytes(true, uint_cfgs.len())?;
+        let chunk_scratch = ans_chunks_scratch_bytes(tokens.len())?;
+        let out_limit = 64 * 1024;
+        // Budget covers retained + header scratch + token chunk scratch + header/token bw growth.
+        let mut bw = BitWriter::new(out_limit);
+        let mut bw_charged = 0usize;
+        let mut budget = WorkingBudget::new(retained + scratch + chunk_scratch + 1024);
+        let (stream, _) = PreparedStream::write_header_multi(
+            true,
+            &[&tokens],
+            1,
+            &ctx_map,
+            &uint_cfgs,
+            &mut bw,
+            &mut bw_charged,
+            out_limit,
+            &mut budget,
+        )?;
+        stream.write_tokens(&tokens, &mut bw, &mut bw_charged, out_limit, &mut budget)?;
+        let headroom = budget.remaining();
+        assert!(headroom >= chunk_scratch);
+        let extra = vec![0u8; headroom];
+        bw.append_aligned_bytes(&extra);
+        bw.check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn write_global_tree_structure_restores_clamp_after_release() -> Result<()> {
+        let (retained, scratch) = entropy_header_bytes(true, 1)?;
+        let chunks = ans_chunks_scratch_bytes(5)?;
+        let peak = retained + scratch + chunks;
+        let out_limit = 64 * 1024;
+
+        let mut measure_bw = BitWriter::new(out_limit);
+        let mut measure_charged = 0usize;
+        let mut measure_budget = WorkingBudget::new(out_limit);
+        write_vardct_global_tree_structure(
+            true,
+            Predictor::Gradient,
+            &mut measure_bw,
+            &mut measure_charged,
+            out_limit,
+            &mut measure_budget,
+        )?;
+        let bw_cap = measure_bw.capacity();
+        assert!(bw_cap > 0);
+
+        let mut bw = BitWriter::new(out_limit);
+        let mut bw_charged = 0usize;
+        let mut budget = WorkingBudget::new(bw_cap + peak);
+        write_vardct_global_tree_structure(
+            true,
+            Predictor::Gradient,
+            &mut bw,
+            &mut bw_charged,
+            out_limit,
+            &mut budget,
+        )?;
+        let headroom = budget.remaining();
+        assert!(headroom >= peak);
+        let extra = vec![0u8; headroom];
+        bw.append_aligned_bytes(&extra);
+        bw.check()?;
+        Ok(())
+    }
 }

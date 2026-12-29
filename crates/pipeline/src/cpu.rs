@@ -14,6 +14,11 @@ use fc_jpeg_enc::{
     ChromaSubsamplingMethod, ColorType as JpegColorType, Encoder as JpegEncoder, ImageBuffer,
     JpegColorType as PlanarColorType, SamplingFactor,
 };
+#[cfg(feature = "img-jxl")]
+use fc_jxl_enc::{
+    EncodeConfig, EncodeError as JxlEncodeError, PixelFormat as JxlPixelFormat, Speed,
+    distance_from_quality, encode_modular, encode_vardct,
+};
 #[cfg(feature = "img-tiff")]
 use fc_tiff::encoder::{
     Compression as TiffEncoderCompression, DeflateLevel, TiffEncoder, colortype,
@@ -23,11 +28,6 @@ use fc_tiff::tags::{ExtraSamples, Predictor, Tag};
 use fc_yuv::{
     BufferStoreMut, YuvConversionMode, YuvPlanarImageMut, YuvRange, YuvStandardMatrix,
     rgb_to_yuv444, rgba_to_yuv444,
-};
-#[cfg(feature = "img-jxl")]
-use jixel::{
-    EncodeConfig, EncodeError as JixelEncodeError, Speed, distance_from_quality, encode_image,
-    encode_image_gray, encode_image_gray_alpha, encode_image_with_alpha,
 };
 
 use fc_webp::{EncodeRequest, LosslessConfig, LossyConfig, PixelLayout};
@@ -1783,9 +1783,11 @@ fn encode_jxl_into(
 ) -> Result<Vec<u8>, PipelineError> {
     let width = decoded.width as usize;
     let height = decoded.height as usize;
-    let mut config = EncodeConfig::default();
-    config.speed = jxl_speed(level);
-    config.num_threads = inner_threads.max(1);
+    let mut config = EncodeConfig {
+        speed: jxl_speed(level),
+        num_threads: inner_threads.max(1),
+        ..EncodeConfig::default()
+    };
 
     match compression {
         ImageCompression::Lossless => config.lossless = true,
@@ -1798,13 +1800,18 @@ fn encode_jxl_into(
         }
     }
 
-    let encoded = match decoded.format {
-        DecodedPixelFormat::L8 => encode_image_gray(pixels, width, height, &config),
-        DecodedPixelFormat::La8 => encode_image_gray_alpha(pixels, width, height, &config),
-        DecodedPixelFormat::Rgb8 => encode_image(pixels, width, height, &config),
-        DecodedPixelFormat::Rgba8 => encode_image_with_alpha(pixels, width, height, &config),
+    let format = match decoded.format {
+        DecodedPixelFormat::L8 => JxlPixelFormat::Gray8,
+        DecodedPixelFormat::La8 => JxlPixelFormat::GrayAlpha8,
+        DecodedPixelFormat::Rgb8 => JxlPixelFormat::Rgb8,
+        DecodedPixelFormat::Rgba8 => JxlPixelFormat::Rgba8,
+    };
+    let encoded = if config.lossless {
+        encode_modular(pixels, width, height, format, &config)
+    } else {
+        encode_vardct(pixels, width, height, format, &config)
     }
-    .map_err(|err: JixelEncodeError| PipelineError::EncodeFailed {
+    .map_err(|err: JxlEncodeError| PipelineError::EncodeFailed {
         path: target.to_path_buf(),
         reason: format!("failed to encode JPEG XL: {err}"),
     })?;
