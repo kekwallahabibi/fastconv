@@ -22,7 +22,9 @@ use crate::enums::{
     compound_mode_y_mode_1, get_block_height, get_block_width, get_plane_residual_size,
     get_tx_class, get_tx_set, is_directional_mode, is_tx_type_in_set, tx_scan_order,
 };
-use crate::frame::{MiInfo, MotionVector, RefSlot, RestorationUnit, get_relative_dist};
+use crate::frame::{
+    MiInfo, MotionVector, RefSlot, RestorationUnit, get_relative_dist, validate_ref_slot,
+};
 use crate::inter::{
     apply_obmc, build_diffwtd_mask, build_interintra_mask, build_wedge_mask, convolve_block,
     distance_weights, inter_round, is_scaled, mv_scaling, warp_block, write_inter_prediction,
@@ -96,8 +98,6 @@ pub(crate) struct TileCtx<'a> {
     pub(crate) obmc_scratch: Vec<i32>,
     pub(crate) mask_scratch: Vec<u8>,
     pub(crate) cdef_coded: bool,
-    pub(crate) tx_depth_grid: Vec<u8>,
-    pub(crate) seg_id_grid: Vec<u8>,
     pub(crate) cfl_alpha_u: i32,
     pub(crate) cfl_alpha_v: i32,
     pub(crate) palette_size_y: u8,
@@ -155,14 +155,32 @@ impl<'a> TileCtx<'a> {
         lr_rows: [usize; 3],
         tile_row: usize,
         tile_col: usize,
-    ) -> Self {
+    ) -> Result<Self> {
         let mi_row_start = hdr.mi_row_starts[tile_row];
         let mi_row_end = hdr.mi_row_starts[tile_row + 1];
         let mi_col_start = hdr.mi_col_starts[tile_col];
         let mi_col_end = hdr.mi_col_starts[tile_col + 1];
         let mi_cols = hdr.mi_cols;
         let mi_rows = hdr.mi_rows;
-        Self {
+        let try_u8 = |len: usize| -> Result<Vec<u8>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+            v.resize(len, 0);
+            Ok(v)
+        };
+        let try_i32 = |len: usize| -> Result<Vec<i32>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+            v.resize(len, 0);
+            Ok(v)
+        };
+        let try_pal = |len: usize| -> Result<Vec<[u16; 8]>> {
+            let mut v = Vec::new();
+            v.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+            v.resize(len, [0; 8]);
+            Ok(v)
+        };
+        Ok(Self {
             seq,
             hdr,
             refs,
@@ -185,22 +203,20 @@ impl<'a> TileCtx<'a> {
             read_deltas: false,
             ref_lr_wiener: [[WIENER_TAPS_MID.map(i32::from); 2]; 3],
             ref_sgr_xqd: [SGRPROJ_XQD_MID.map(i32::from); 3],
-            above_level_ctx: [vec![0; mi_cols], vec![0; mi_cols], vec![0; mi_cols]],
-            left_level_ctx: [vec![0; mi_rows], vec![0; mi_rows], vec![0; mi_rows]],
-            above_dc_ctx: [vec![0; mi_cols], vec![0; mi_cols], vec![0; mi_cols]],
-            left_dc_ctx: [vec![0; mi_rows], vec![0; mi_rows], vec![0; mi_rows]],
-            above_seg_pred_ctx: vec![0; mi_cols],
-            left_seg_pred_ctx: vec![0; mi_rows],
-            residual_scratch: vec![0; 64 * 64],
-            quant_scratch: vec![0; 32 * 32],
-            pred0_scratch: vec![0; 128 * 128],
-            pred1_scratch: vec![0; 128 * 128],
-            inter_scratch: vec![0; 160 * 128],
-            obmc_scratch: vec![0; 128 * 64],
-            mask_scratch: vec![0; 128 * 128],
+            above_level_ctx: [try_u8(mi_cols)?, try_u8(mi_cols)?, try_u8(mi_cols)?],
+            left_level_ctx: [try_u8(mi_rows)?, try_u8(mi_rows)?, try_u8(mi_rows)?],
+            above_dc_ctx: [try_u8(mi_cols)?, try_u8(mi_cols)?, try_u8(mi_cols)?],
+            left_dc_ctx: [try_u8(mi_rows)?, try_u8(mi_rows)?, try_u8(mi_rows)?],
+            above_seg_pred_ctx: try_u8(mi_cols)?,
+            left_seg_pred_ctx: try_u8(mi_rows)?,
+            residual_scratch: try_i32(64 * 64)?,
+            quant_scratch: try_i32(32 * 32)?,
+            pred0_scratch: try_i32(128 * 128)?,
+            pred1_scratch: try_i32(128 * 128)?,
+            inter_scratch: try_i32(160 * 128)?,
+            obmc_scratch: try_i32(128 * 64)?,
+            mask_scratch: try_u8(128 * 128)?,
             cdef_coded: false,
-            tx_depth_grid: vec![0; mi_cols * mi_rows],
-            seg_id_grid: vec![0; mi_cols * mi_rows],
             cfl_alpha_u: 0,
             cfl_alpha_v: 0,
             palette_size_y: 0,
@@ -208,10 +224,10 @@ impl<'a> TileCtx<'a> {
             palette_colors_y: [0; 8],
             palette_colors_u: [0; 8],
             palette_colors_v: [0; 8],
-            above_pal_colors: [vec![[0; 8]; mi_cols], vec![[0; 8]; mi_cols]],
-            left_pal_colors: [vec![[0; 8]; mi_rows], vec![[0; 8]; mi_rows]],
-            color_map_y: vec![0; 64 * 64],
-            color_map_uv: vec![0; 64 * 64],
+            above_pal_colors: [try_pal(mi_cols)?, try_pal(mi_cols)?],
+            left_pal_colors: [try_pal(mi_rows)?, try_pal(mi_rows)?],
+            color_map_y: try_u8(64 * 64)?,
+            color_map_uv: try_u8(64 * 64)?,
             color_map_uv_stride: 64,
             use_filter_intra: false,
             filter_intra_mode: 0,
@@ -237,7 +253,7 @@ impl<'a> TileCtx<'a> {
             local_warp_valid: false,
             local_warp_params: [0; 6],
             local_shear: (0, 0, 0, 0),
-        }
+        })
     }
 
     fn clear_block_decoded_flags(&mut self, r: usize, c: usize, sb_size4: usize) {
@@ -681,7 +697,6 @@ impl<'a> TileCtx<'a> {
                 self.mi_grid[rr * cols + cc] = base_info;
                 self.mi_grid[rr * cols + cc].cdef_idx = prev_cdef;
                 self.delta_lf_grid[rr * cols + cc] = self.delta_lf;
-                self.seg_id_grid[rr * cols + cc] = segment_id;
             }
             if self.palette_size_y > 0 {
                 self.left_pal_colors[0][rr] = self.palette_colors_y;
@@ -707,7 +722,7 @@ impl<'a> TileCtx<'a> {
 
         // Compute inter / interintra prediction for the entire block before residuals (Section 5.11.33)
         if is_inter {
-            self.compute_inter_prediction(r, c, bsize, y_mode, has_chroma);
+            self.compute_inter_prediction(r, c, bsize, y_mode, has_chroma)?;
         }
 
         // Residual decoding per plane (Section 5.11.34) with 64x64 chunking for 128x* blocks
@@ -1348,8 +1363,8 @@ impl<'a> TileCtx<'a> {
             if comp_mode == NEWMV {
                 let diff = self.read_mv(sym)?;
                 self.cur_mv[i] = MotionVector {
-                    row: pred_mv.row.wrapping_add(diff.row),
-                    col: pred_mv.col.wrapping_add(diff.col),
+                    row: (i32::from(pred_mv.row) + i32::from(diff.row)).clamp(-16384, 16384) as i16,
+                    col: (i32::from(pred_mv.col) + i32::from(diff.col)).clamp(-16384, 16384) as i16,
                 };
             } else {
                 self.cur_mv[i] = pred_mv;
@@ -1926,7 +1941,7 @@ impl<'a> TileCtx<'a> {
         bsize: u8,
         y_mode: u8,
         has_chroma: bool,
-    ) {
+    ) -> Result<()> {
         let num_planes = if has_chroma { self.seq.num_planes } else { 1 };
         let sb_mask = self.seq.sb_size_mi() - 1;
         let sub_r_base = mi_row & sb_mask;
@@ -2050,7 +2065,7 @@ impl<'a> TileCtx<'a> {
                         y_mode,
                         sx,
                         sy,
-                    );
+                    )?;
                     xx += pred_w;
                     c_off += 1;
                 }
@@ -2058,6 +2073,7 @@ impl<'a> TileCtx<'a> {
                 r_off += 1;
             }
         }
+        Ok(())
     }
 
     #[allow(
@@ -2078,7 +2094,7 @@ impl<'a> TileCtx<'a> {
         y_mode: u8,
         sx: u8,
         sy: u8,
-    ) {
+    ) -> Result<()> {
         let cols = self.hdr.mi_cols;
         let bd = self.seq.bit_depth;
         let info = self.mi_grid[cand_row * cols + cand_col];
@@ -2111,9 +2127,8 @@ impl<'a> TileCtx<'a> {
             let rf_u = rf as usize;
             let ref_idx = usize::from(self.hdr.ref_frame_idx[rf_u - LAST_FRAME]);
             let slot = &self.refs[ref_idx];
-            let Some(ref_frame) = &slot.frame else {
-                continue;
-            };
+            let ref_frame =
+                validate_ref_slot(slot, self.hdr.frame_width, self.hdr.frame_height, self.seq)?;
             let gm = &self.hdr.gm_params[rf_u];
             let scaled = is_scaled(
                 slot.upscaled_width,
@@ -2200,7 +2215,7 @@ impl<'a> TileCtx<'a> {
                     bd,
                     &mut self.inter_scratch,
                     out,
-                );
+                )?;
             }
         }
 
@@ -2286,8 +2301,9 @@ impl<'a> TileCtx<'a> {
                 self.strides[plane],
                 &mut self.inter_scratch,
                 &mut self.obmc_scratch,
-            );
+            )?;
         }
+        Ok(())
     }
 
     fn get_palette_cache(&self, r: usize, c: usize, plane: usize) -> ([u16; 16], usize) {

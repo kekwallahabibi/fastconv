@@ -426,7 +426,13 @@ fn iidtx(t: &mut [i32], n: u32) {
     match n {
         2 => {
             for v in &mut t[..len] {
-                *v = round2_i32(*v * 5793, 12);
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "|v| <= 524288 -> result fits i32"
+                )]
+                {
+                    *v = round2_i64(i64::from(*v) * 5793, 12) as i32;
+                }
             }
         }
         3 => {
@@ -436,7 +442,13 @@ fn iidtx(t: &mut [i32], n: u32) {
         }
         4 => {
             for v in &mut t[..len] {
-                *v = round2_i32(*v * 11586, 12);
+                #[allow(
+                    clippy::cast_possible_truncation,
+                    reason = "|v| <= 524288 -> result fits i32"
+                )]
+                {
+                    *v = round2_i64(i64::from(*v) * 11586, 12) as i32;
+                }
             }
         }
         _ => {

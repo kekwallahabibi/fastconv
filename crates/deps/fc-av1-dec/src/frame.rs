@@ -1,6 +1,8 @@
 //! Frame buffers, reference frame pool, per-MI block metadata, and motion
 //! vector storage.
 
+use std::sync::Arc;
+
 use crate::cdf::TileCdfs;
 use crate::enums::{
     FRAME_LF_COUNT, MAX_FRAME_BUFFER_BYTES, MAX_SEGMENTS, NUM_REF_FRAMES, REFS_PER_FRAME,
@@ -194,6 +196,41 @@ impl DecodedFrame {
         })
     }
 
+    pub(crate) fn try_clone(&self) -> Result<Self> {
+        let clone_plane = |p: &PlaneData| -> Result<PlaneData> {
+            match p {
+                PlaneData::U8(v) => {
+                    let mut out = Vec::new();
+                    out.try_reserve_exact(v.len())
+                        .map_err(|_| Error::OutOfMemory)?;
+                    out.extend_from_slice(v);
+                    Ok(PlaneData::U8(out))
+                }
+                PlaneData::U16(v) => {
+                    let mut out = Vec::new();
+                    out.try_reserve_exact(v.len())
+                        .map_err(|_| Error::OutOfMemory)?;
+                    out.extend_from_slice(v);
+                    Ok(PlaneData::U16(out))
+                }
+            }
+        };
+        Ok(Self {
+            width: self.width,
+            height: self.height,
+            uv_width: self.uv_width,
+            uv_height: self.uv_height,
+            y_stride: self.y_stride,
+            uv_stride: self.uv_stride,
+            bit_depth: self.bit_depth,
+            layout: self.layout,
+            color_info: self.color_info,
+            y: clone_plane(&self.y)?,
+            u: self.u.as_ref().map(clone_plane).transpose()?,
+            v: self.v.as_ref().map(clone_plane).transpose()?,
+        })
+    }
+
     pub(crate) fn y_u8(&self) -> &[u8] {
         self.y.as_u8()
     }
@@ -367,12 +404,12 @@ pub(crate) struct RefSlot {
     pub(crate) subsampling_y: u8,
     pub(crate) bit_depth: u8,
     pub(crate) mono_chrome: bool,
-    pub(crate) frame: Option<DecodedFrame>,
-    pub(crate) saved_cdfs: Option<Box<TileCdfs>>,
+    pub(crate) frame: Option<Arc<DecodedFrame>>,
+    pub(crate) saved_cdfs: Option<Arc<TileCdfs>>,
     pub(crate) saved_order_hints: [u32; NUM_REF_FRAMES],
     pub(crate) saved_gm_params: [GlobalMotionParams; NUM_REF_FRAMES],
-    pub(crate) saved_seg_ids: Vec<u8>,
-    pub(crate) saved_mvs: Vec<SavedMv>,
+    pub(crate) saved_seg_ids: Arc<[u8]>,
+    pub(crate) saved_mvs: Arc<[SavedMv]>,
     pub(crate) saved_lf_ref_deltas: [i8; NUM_REF_FRAMES],
     pub(crate) saved_lf_mode_deltas: [i8; 2],
     pub(crate) saved_feature_enabled: [[bool; SEG_LVL_MAX]; MAX_SEGMENTS],
@@ -403,8 +440,8 @@ impl Default for RefSlot {
             saved_cdfs: None,
             saved_order_hints: [0; NUM_REF_FRAMES],
             saved_gm_params: [GlobalMotionParams::identity(); NUM_REF_FRAMES],
-            saved_seg_ids: Vec::new(),
-            saved_mvs: Vec::new(),
+            saved_seg_ids: Arc::from([]),
+            saved_mvs: Arc::from([]),
             saved_lf_ref_deltas: [1, 0, 0, 0, -1, 0, -1, -1],
             saved_lf_mode_deltas: [0; 2],
             saved_feature_enabled: [[false; SEG_LVL_MAX]; MAX_SEGMENTS],
@@ -413,6 +450,42 @@ impl Default for RefSlot {
             showable_frame: false,
         }
     }
+}
+
+/// Validates that a reference slot is initialized, format-compatible, and
+/// within AV1 Section 6.8.4 scaling bounds (2x upscale, 16x downscale).
+pub(crate) fn validate_ref_slot<'a>(
+    slot: &'a RefSlot,
+    frame_w: u32,
+    frame_h: u32,
+    seq: &SequenceHeader,
+) -> Result<&'a DecodedFrame> {
+    if !slot.valid {
+        return Err(Error::invalid("inter block references empty slot"));
+    }
+    let rf = slot
+        .frame
+        .as_deref()
+        .ok_or_else(|| Error::invalid("inter block reference slot missing frame"))?;
+    if slot.bit_depth != seq.bit_depth
+        || slot.subsampling_x != seq.subsampling_x
+        || slot.subsampling_y != seq.subsampling_y
+        || slot.mono_chrome != seq.mono_chrome
+    {
+        return Err(Error::invalid(
+            "inter block references slot with mismatched format",
+        ));
+    }
+    let rw = u64::from(slot.upscaled_width);
+    let rh = u64::from(slot.frame_height);
+    let fw = u64::from(frame_w);
+    let fh = u64::from(frame_h);
+    if rw == 0 || rh == 0 || fw > 2 * rw || rw > 16 * fw || fh > 2 * rh || rh > 16 * fh {
+        return Err(Error::invalid(
+            "reference frame dimensions exceed AV1 scaling limits",
+        ));
+    }
+    Ok(rf)
 }
 
 /// Computes `get_relative_dist(a, b)` per Section 7.2.

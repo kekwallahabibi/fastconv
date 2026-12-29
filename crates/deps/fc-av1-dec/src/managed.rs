@@ -1,6 +1,7 @@
 //! Safe managed public API matching the surface consumed by `fastconv-pipeline`.
 
 use std::fmt;
+use std::sync::Arc;
 
 use crate::decoder::CoreDecoder;
 use crate::frame::DecodedFrame;
@@ -54,13 +55,14 @@ pub type Result<T> = std::result::Result<T, Error>;
 /// Decoder configuration settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
-    /// Worker thread count (scalar single-threaded decoder honours validation;
-    /// values `0` or `>= 1` are accepted where `0` means auto).
+    /// Worker thread count (this scalar single-threaded decoder ignores the
+    /// value; `0` or any positive value is accepted).
     pub threads: u32,
-    /// Hard pixel count cap (`width * height`); `0` disables the explicit cap
-    /// beyond the decoder's built-in safety limit.
+    /// Hard display pixel count cap (`width * height`); `0` uses the built-in
+    /// 128M-pixel safety ceiling.
     pub frame_size_limit: u32,
-    /// Maximum frame delay (`1` = immediate output).
+    /// Maximum frame delay (scalar decoder outputs synchronously with effective
+    /// delay `1`; values `<= 64` are accepted for API compatibility).
     pub max_frame_delay: u32,
 }
 
@@ -237,40 +239,40 @@ pub struct ColorInfo {
     pub color_range: ColorRange,
 }
 
-/// A decoded AV1 frame owning its planar buffers.
+/// A decoded AV1 frame sharing its immutable planar buffers via `Arc`.
 #[derive(Clone, Debug)]
 pub struct Frame {
-    pub(crate) inner: DecodedFrame,
+    pub(crate) inner: Arc<DecodedFrame>,
 }
 
 impl Frame {
     /// Display width in luma samples.
     #[must_use]
-    pub const fn width(&self) -> u32 {
+    pub fn width(&self) -> u32 {
         self.inner.width
     }
 
     /// Display height in luma samples.
     #[must_use]
-    pub const fn height(&self) -> u32 {
+    pub fn height(&self) -> u32 {
         self.inner.height
     }
 
     /// Bit depth (`8`, `10`, or `12`).
     #[must_use]
-    pub const fn bit_depth(&self) -> u8 {
+    pub fn bit_depth(&self) -> u8 {
         self.inner.bit_depth
     }
 
     /// Chroma subsampling layout.
     #[must_use]
-    pub const fn pixel_layout(&self) -> PixelLayout {
+    pub fn pixel_layout(&self) -> PixelLayout {
         self.inner.layout
     }
 
     /// Signalled color metadata.
     #[must_use]
-    pub const fn color_info(&self) -> ColorInfo {
+    pub fn color_info(&self) -> ColorInfo {
         self.inner.color_info
     }
 
@@ -467,9 +469,10 @@ impl Decoder {
         })
     }
 
-    /// Feeds one AV1 temporal unit / packet (OBU sequence) and returns the next
-    /// ready decoded frame if available. Passing an empty slice polls queued
-    /// frames without adding new data.
+    /// Feeds one AV1 temporal unit / packet (low-overhead OBU sequence; not
+    /// Annex-B length-prefixed format) and returns the next ready decoded frame
+    /// if available. Passing an empty slice polls queued frames without adding
+    /// new data.
     ///
     /// # Errors
     /// Returns [`Error`] on invalid bitstream syntax, unsupported features, or
@@ -486,7 +489,7 @@ impl Decoder {
         self.inner.get_frame()
     }
 
-    /// Flushes and returns all remaining output frames.
+    /// Drains all remaining output frames and resets decoder state.
     ///
     /// # Errors
     /// Returns [`Error`] if flushing fails.

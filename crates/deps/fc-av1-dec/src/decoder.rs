@@ -2,11 +2,12 @@
 //! post-tile in-loop filtering, superres upsampling, film grain, and frame output queue.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use crate::cdf::TileCdfs;
 use crate::enums::{
-    FrameType, INTRA_FRAME, LAST_FRAME, MAX_OBUS_PER_PACKET, NUM_REF_FRAMES, ObuType,
-    PRIMARY_REF_NONE, REFMVS_LIMIT, RESTORE_NONE,
+    FrameType, INTRA_FRAME, LAST_FRAME, MAX_FRAME_BUFFER_BYTES, MAX_OBUS_PER_PACKET,
+    NUM_REF_FRAMES, ObuType, PRIMARY_REF_NONE, REFMVS_LIMIT, RESTORE_NONE,
 };
 use crate::filters::{apply_cdef, apply_loop_filter, apply_loop_restoration, apply_superres};
 use crate::frame::{
@@ -35,6 +36,7 @@ pub(crate) struct CoreDecoder {
     pending_lr_cols: [usize; 3],
     pending_lr_rows: [usize; 3],
     pending_mfmvs: MotionField,
+    pending_tile_seen: Vec<bool>,
     prev_frame_id: u32,
     refs: [RefSlot; NUM_REF_FRAMES],
     out_queue: VecDeque<Frame>,
@@ -61,6 +63,7 @@ impl CoreDecoder {
             pending_lr_cols: [0; 3],
             pending_lr_rows: [0; 3],
             pending_mfmvs: MotionField::empty(),
+            pending_tile_seen: Vec::new(),
             prev_frame_id: 0,
             refs: std::array::from_fn(|_| RefSlot::default()),
             out_queue: VecDeque::new(),
@@ -81,7 +84,28 @@ impl CoreDecoder {
 
     pub(crate) fn flush(&mut self) -> Result<Vec<Frame>> {
         let out: Vec<Frame> = self.out_queue.drain(..).collect();
+        self.seq = None;
+        self.clear_pending();
+        self.prev_frame_id = 0;
+        self.refs = std::array::from_fn(|_| RefSlot::default());
         Ok(out)
+    }
+
+    fn clear_pending(&mut self) {
+        self.pending_hdr = None;
+        self.pending_planes = None;
+        self.pending_strides = [0; 3];
+        self.pending_mi.clear();
+        self.pending_dlf.clear();
+        self.pending_cdfs = None;
+        for lr in &mut self.pending_lr {
+            lr.clear();
+        }
+        self.pending_lr_cols = [0; 3];
+        self.pending_lr_rows = [0; 3];
+        self.pending_mfmvs = MotionField::empty();
+        self.pending_tile_seen.clear();
+        self.tiles_decoded = 0;
     }
 
     fn process_obus(&mut self, data: &[u8]) -> Result<()> {
@@ -97,7 +121,21 @@ impl CoreDecoder {
             match obu_hdr.obu_type {
                 ObuType::TemporalDelimiter | ObuType::Padding | ObuType::Metadata => {}
                 ObuType::SequenceHeader => {
+                    if self.pending_hdr.is_some() {
+                        return Err(Error::invalid(
+                            "sequence header received before previous frame completed",
+                        ));
+                    }
                     let seq = parse_sequence_header(payload)?;
+                    if let Some(prev) = &self.seq
+                        && (prev.bit_depth != seq.bit_depth
+                            || prev.subsampling_x != seq.subsampling_x
+                            || prev.subsampling_y != seq.subsampling_y
+                            || prev.mono_chrome != seq.mono_chrome
+                            || prev.num_planes != seq.num_planes)
+                    {
+                        self.refs = std::array::from_fn(|_| RefSlot::default());
+                    }
                     self.seq = Some(seq);
                 }
                 ObuType::FrameHeader | ObuType::RedundantFrameHeader => {
@@ -118,6 +156,9 @@ impl CoreDecoder {
                             .get(hdr.header_bytes..)
                             .ok_or_else(|| Error::invalid("Frame OBU missing tile group"))?;
                         self.handle_tile_group(tg_payload)?;
+                        if self.pending_hdr.is_some() {
+                            return Err(Error::invalid("Frame OBU did not contain all tiles"));
+                        }
                     }
                 }
                 ObuType::TileList => {
@@ -135,6 +176,11 @@ impl CoreDecoder {
         obu_hdr: crate::obu::ObuHeader,
         is_frame_obu: bool,
     ) -> Result<FrameHeader> {
+        if self.pending_hdr.is_some() {
+            return Err(Error::invalid(
+                "new frame header received before previous frame completed",
+            ));
+        }
         let seq = self
             .seq
             .as_ref()
@@ -151,22 +197,24 @@ impl CoreDecoder {
         self.prev_frame_id = hdr.current_frame_id;
         if hdr.show_existing_frame {
             let idx = hdr.frame_to_show_map_idx;
-            let slot = self.refs[idx].clone();
-            if !slot.valid {
+            if !self.refs[idx].valid {
                 return Err(Error::invalid("show_existing_frame references empty slot"));
             }
+            let slot = self.refs[idx].clone();
             if slot.frame_type == FrameType::KeyFrame as u8 {
                 for dst in &mut self.refs {
                     *dst = slot.clone();
                 }
             }
-            if let Some(mut frame) = slot.frame {
+            if let Some(frame_arc) = slot.frame {
                 if seq.film_grain_params_present && slot.film_grain.apply_grain {
+                    let mut frame = frame_arc.try_clone()?;
+                    let slot_planes = if slot.mono_chrome { 1 } else { 3 };
                     let dw = frame.width as usize;
                     let dh = frame.height as usize;
                     let mut tmp = [Vec::new(), Vec::new(), Vec::new()];
                     let mut tmp_strides = [0_usize; 3];
-                    for plane in 0..seq.num_planes {
+                    for plane in 0..slot_planes {
                         let (pw, ph, st) = frame.plane_dims(plane);
                         let cap = pw
                             .checked_mul(ph)
@@ -188,14 +236,14 @@ impl CoreDecoder {
                         tmp_strides,
                         dw,
                         dh,
-                        seq.num_planes,
-                        seq.subsampling_x,
-                        seq.subsampling_y,
-                        seq.bit_depth,
-                        seq.color_info.matrix_coefficients == MatrixCoefficients::Identity,
+                        slot_planes,
+                        slot.subsampling_x,
+                        slot.subsampling_y,
+                        slot.bit_depth,
+                        frame.color_info.matrix_coefficients == MatrixCoefficients::Identity,
                         &slot.film_grain,
                     )?;
-                    for plane in 0..seq.num_planes {
+                    for plane in 0..slot_planes {
                         let (pw, ph, st) = frame.plane_dims(plane);
                         if let Some(pl) = frame.plane_mut(plane) {
                             for r in 0..ph {
@@ -205,8 +253,12 @@ impl CoreDecoder {
                             }
                         }
                     }
+                    self.out_queue.push_back(Frame {
+                        inner: Arc::new(frame),
+                    });
+                } else {
+                    self.out_queue.push_back(Frame { inner: frame_arc });
                 }
-                self.out_queue.push_back(Frame { inner: frame });
             }
             return Ok(hdr);
         }
@@ -225,6 +277,29 @@ impl CoreDecoder {
             uv_w.checked_mul(uv_h)
                 .ok_or_else(|| Error::limit("UV working buffer overflow"))?
         };
+        let mi_total = hdr
+            .mi_cols
+            .checked_mul(hdr.mi_rows)
+            .ok_or_else(|| Error::limit("MI grid overflow"))?;
+        let working_bytes =
+            y_len
+                .checked_add(
+                    uv_len
+                        .checked_mul(2)
+                        .ok_or_else(|| Error::limit("UV bytes overflow"))?,
+                )
+                .and_then(|s| s.checked_mul(std::mem::size_of::<u16>()))
+                .and_then(|b| {
+                    b.checked_add(mi_total.checked_mul(
+                        std::mem::size_of::<MiInfo>() + std::mem::size_of::<[i8; 4]>(),
+                    )?)
+                })
+                .ok_or_else(|| Error::limit("working buffer bytes overflow"))?;
+        if u64::try_from(working_bytes).unwrap_or(u64::MAX) > MAX_FRAME_BUFFER_BYTES {
+            return Err(Error::limit(
+                "padded AV1 working buffer exceeds 1 GiB safety cap",
+            ));
+        }
         let mut y = Vec::new();
         y.try_reserve_exact(y_len).map_err(|_| Error::OutOfMemory)?;
         y.resize(y_len, 0);
@@ -237,10 +312,6 @@ impl CoreDecoder {
             .map_err(|_| Error::OutOfMemory)?;
         v.resize(uv_len, 0);
 
-        let mi_total = hdr
-            .mi_cols
-            .checked_mul(hdr.mi_rows)
-            .ok_or_else(|| Error::limit("MI grid overflow"))?;
         let mut mi = Vec::new();
         mi.try_reserve_exact(mi_total)
             .map_err(|_| Error::OutOfMemory)?;
@@ -287,6 +358,11 @@ impl CoreDecoder {
             }
         }
 
+        let total_tiles = hdr.tile_cols * hdr.tile_rows;
+        let mut seen = Vec::new();
+        seen.try_reserve_exact(total_tiles)
+            .map_err(|_| Error::OutOfMemory)?;
+        seen.resize(total_tiles, false);
         let mfmvs = motion_field_estimation(seq, &hdr, &self.refs)?;
         self.pending_planes = Some([y, u, v]);
         self.pending_strides = [coded_w, uv_w, uv_w];
@@ -297,6 +373,7 @@ impl CoreDecoder {
         self.pending_lr_cols = lr_cols;
         self.pending_lr_rows = lr_rows;
         self.pending_mfmvs = mfmvs;
+        self.pending_tile_seen = seen;
         self.pending_hdr = Some(hdr.clone());
         self.tiles_decoded = 0;
         Ok(hdr)
@@ -329,7 +406,7 @@ impl CoreDecoder {
                 let slot = usize::from(hdr.ref_frame_idx[usize::from(hdr.primary_ref_frame)]);
                 let rslot = &self.refs[slot];
                 if rslot.mi_cols == hdr.mi_cols && rslot.mi_rows == hdr.mi_rows {
-                    rslot.saved_seg_ids.as_slice()
+                    &rslot.saved_seg_ids
                 } else {
                     &[]
                 }
@@ -338,6 +415,13 @@ impl CoreDecoder {
             };
 
         for tile in tiles {
+            let seen_slot = self
+                .pending_tile_seen
+                .get_mut(tile.tile_num)
+                .ok_or_else(|| Error::invalid("tile index out of range"))?;
+            if *seen_slot {
+                return Err(Error::invalid("duplicate tile index in frame"));
+            }
             let mut tile_cdfs = base_cdfs.clone();
             if hdr.is_intra() {
                 tile_cdfs.reset_intra_frame_y_mode();
@@ -358,17 +442,18 @@ impl CoreDecoder {
                 self.pending_lr_rows,
                 tile.tile_row,
                 tile.tile_col,
-            );
+            )?;
             ctx.decode_tile(tile.data)?;
             if !hdr.disable_frame_end_update_cdf && tile.tile_num == hdr.context_update_tile_id {
                 saved_cdfs_out = Some(tile_cdfs);
             }
+            *seen_slot = true;
             self.tiles_decoded += 1;
         }
         if let Some(sc) = saved_cdfs_out {
             self.pending_cdfs = Some(sc);
         }
-        if self.tiles_decoded >= total_tiles {
+        if self.tiles_decoded == total_tiles {
             self.finalize_frame()?;
         }
         Ok(())
@@ -402,13 +487,24 @@ impl CoreDecoder {
         // Save pre-CDEF copy only when loop restoration needs stripe boundaries (Section 7.17.6)
         let mut pre_cdef: [Vec<u16>; 3] = if hdr.uses_lr && !hdr.all_lossless && !hdr.allow_intrabc
         {
-            [planes[0].clone(), planes[1].clone(), planes[2].clone()]
+            let clone_one = |src: &[u16]| -> Result<Vec<u16>> {
+                let mut out = Vec::new();
+                out.try_reserve_exact(src.len())
+                    .map_err(|_| Error::OutOfMemory)?;
+                out.extend_from_slice(src);
+                Ok(out)
+            };
+            [
+                clone_one(&planes[0])?,
+                clone_one(&planes[1])?,
+                clone_one(&planes[2])?,
+            ]
         } else {
             [Vec::new(), Vec::new(), Vec::new()]
         };
 
         // 2. CDEF (Section 7.15)
-        apply_cdef(&mut planes, strides, &hdr, &seq, &self.pending_mi);
+        apply_cdef(&mut planes, strides, &hdr, &seq, &self.pending_mi)?;
 
         // 3. Superres horizontal upsampling (Section 7.16)
         if hdr.upscaled_width != hdr.frame_width {
@@ -479,7 +575,7 @@ impl CoreDecoder {
             &self.pending_lr,
             self.pending_lr_cols,
             self.pending_lr_rows,
-        );
+        )?;
 
         // Build clean reference DecodedFrame (before film grain!)
         let display_w = hdr.upscaled_width;
@@ -527,44 +623,55 @@ impl CoreDecoder {
         }
 
         // Update reference frame slots per refresh_frame_flags (Section 7.19 & 7.20)
-        let saved_cdfs = self.pending_cdfs.take();
-        let saved_seg: Vec<u8> = self.pending_mi.iter().map(|m| m.segment_id).collect();
-        let saved_mvs: Vec<SavedMv> = if hdr.refresh_frame_flags != 0 {
-            self.pending_mi
-                .iter()
-                .map(|m| {
-                    let mut best = SavedMv {
-                        ref_frame: -1,
-                        mv: crate::frame::MotionVector::ZERO,
-                    };
-                    if !hdr.is_intra() {
-                        for list in 0..2 {
-                            let r = m.ref_frame[list];
-                            if r > INTRA_FRAME as i8 {
-                                let ref_idx =
-                                    usize::from(hdr.ref_frame_idx[r as usize - LAST_FRAME]);
-                                let dist = get_relative_dist(
-                                    self.refs[ref_idx].order_hint,
-                                    hdr.order_hint,
-                                    &seq,
-                                );
-                                if dist < 0 {
-                                    let mv = m.mv[list];
-                                    if i32::from(mv.row).abs() <= REFMVS_LIMIT
-                                        && i32::from(mv.col).abs() <= REFMVS_LIMIT
-                                    {
-                                        best = SavedMv { ref_frame: r, mv };
-                                    }
+        let saved_cdfs: Option<Arc<TileCdfs>> = self.pending_cdfs.take().map(Arc::from);
+        let saved_seg: Arc<[u8]> = if hdr.refresh_frame_flags != 0 {
+            let mut seg = Vec::new();
+            seg.try_reserve_exact(self.pending_mi.len())
+                .map_err(|_| Error::OutOfMemory)?;
+            for m in &self.pending_mi {
+                seg.push(m.segment_id);
+            }
+            Arc::from(seg)
+        } else {
+            Arc::from([])
+        };
+        let saved_mvs: Arc<[SavedMv]> = if hdr.refresh_frame_flags != 0 {
+            let mut mvs = Vec::new();
+            mvs.try_reserve_exact(self.pending_mi.len())
+                .map_err(|_| Error::OutOfMemory)?;
+            for m in &self.pending_mi {
+                let mut best = SavedMv {
+                    ref_frame: -1,
+                    mv: crate::frame::MotionVector::ZERO,
+                };
+                if !hdr.is_intra() {
+                    for list in 0..2 {
+                        let r = m.ref_frame[list];
+                        if r > INTRA_FRAME as i8 {
+                            let ref_idx = usize::from(hdr.ref_frame_idx[r as usize - LAST_FRAME]);
+                            let dist = get_relative_dist(
+                                self.refs[ref_idx].order_hint,
+                                hdr.order_hint,
+                                &seq,
+                            );
+                            if dist < 0 {
+                                let mv = m.mv[list];
+                                if i32::from(mv.row).abs() <= REFMVS_LIMIT
+                                    && i32::from(mv.col).abs() <= REFMVS_LIMIT
+                                {
+                                    best = SavedMv { ref_frame: r, mv };
                                 }
                             }
                         }
                     }
-                    best
-                })
-                .collect()
+                }
+                mvs.push(best);
+            }
+            Arc::from(mvs)
         } else {
-            Vec::new()
+            Arc::from([])
         };
+        let ref_frame_arc = Arc::new(ref_frame);
         for i in 0..NUM_REF_FRAMES {
             if (hdr.refresh_frame_flags & (1_u8 << i)) != 0 {
                 let mut slot = RefSlot {
@@ -583,12 +690,12 @@ impl CoreDecoder {
                     subsampling_y: seq.subsampling_y,
                     bit_depth: seq.bit_depth,
                     mono_chrome: seq.mono_chrome,
-                    frame: Some(ref_frame.clone()),
-                    saved_cdfs: saved_cdfs.clone(),
+                    frame: Some(Arc::clone(&ref_frame_arc)),
+                    saved_cdfs: saved_cdfs.as_ref().map(Arc::clone),
                     saved_order_hints: hdr.order_hints,
                     saved_gm_params: hdr.gm_params,
-                    saved_seg_ids: saved_seg.clone(),
-                    saved_mvs: saved_mvs.clone(),
+                    saved_seg_ids: Arc::clone(&saved_seg),
+                    saved_mvs: Arc::clone(&saved_mvs),
                     saved_lf_ref_deltas: hdr.loop_filter_ref_deltas,
                     saved_lf_mode_deltas: hdr.loop_filter_mode_deltas,
                     saved_feature_enabled: hdr.feature_enabled,
@@ -606,6 +713,7 @@ impl CoreDecoder {
         // 5. Film grain (applied only on displayed output, never ref frames!)
         if hdr.show_frame {
             if hdr.film_grain.apply_grain {
+                let mut out_frame = ref_frame_arc.try_clone()?;
                 apply_film_grain(
                     &mut planes,
                     strides,
@@ -619,10 +727,10 @@ impl CoreDecoder {
                     &hdr.film_grain,
                 )?;
                 for plane in 0..seq.num_planes {
-                    let (pw, ph, dst_stride) = ref_frame.plane_dims(plane);
+                    let (pw, ph, dst_stride) = out_frame.plane_dims(plane);
                     let src_stride = strides[plane];
                     let src = &planes[plane];
-                    if let Some(dst_plane) = ref_frame.plane_mut(plane) {
+                    if let Some(dst_plane) = out_frame.plane_mut(plane) {
                         for r in 0..ph {
                             for c in 0..pw {
                                 dst_plane.set(r * dst_stride + c, src[r * src_stride + c]);
@@ -630,9 +738,16 @@ impl CoreDecoder {
                         }
                     }
                 }
+                self.out_queue.push_back(Frame {
+                    inner: Arc::new(out_frame),
+                });
+            } else {
+                self.out_queue.push_back(Frame {
+                    inner: ref_frame_arc,
+                });
             }
-            self.out_queue.push_back(Frame { inner: ref_frame });
         }
+        self.pending_tile_seen.clear();
         Ok(())
     }
 }

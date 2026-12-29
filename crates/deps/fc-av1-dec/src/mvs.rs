@@ -450,11 +450,15 @@ pub(crate) fn setup_global_mv(
             + (i64::from(gm.params[5]) - unit) * y
             + i64::from(gm.params[1]);
         if hdr.allow_high_precision_mv {
-            mv.row = round2_signed_i64(yc, (WARPEDMODEL_PREC_BITS - 3) as u8) as i16;
-            mv.col = round2_signed_i64(xc, (WARPEDMODEL_PREC_BITS - 3) as u8) as i16;
+            mv.row = round2_signed_i64(yc, (WARPEDMODEL_PREC_BITS - 3) as u8).clamp(-16384, 16384)
+                as i16;
+            mv.col = round2_signed_i64(xc, (WARPEDMODEL_PREC_BITS - 3) as u8).clamp(-16384, 16384)
+                as i16;
         } else {
-            mv.row = (round2_signed_i64(yc, (WARPEDMODEL_PREC_BITS - 2) as u8) * 2) as i16;
-            mv.col = (round2_signed_i64(xc, (WARPEDMODEL_PREC_BITS - 2) as u8) * 2) as i16;
+            mv.row = (round2_signed_i64(yc, (WARPEDMODEL_PREC_BITS - 2) as u8) * 2)
+                .clamp(-16384, 16384) as i16;
+            mv.col = (round2_signed_i64(xc, (WARPEDMODEL_PREC_BITS - 2) as u8) * 2)
+                .clamp(-16384, 16384) as i16;
         }
     }
     lower_mv_precision(&mut mv, hdr.allow_high_precision_mv, hdr.force_integer_mv);
@@ -949,8 +953,8 @@ pub(crate) fn find_mv_stack(
                                     if hdr.ref_frame_sign_bias[cand_ref as usize]
                                         != hdr.ref_frame_sign_bias[ref_frame[list] as usize]
                                     {
-                                        cm.row = -cm.row;
-                                        cm.col = -cm.col;
+                                        cm.row = cm.row.saturating_neg();
+                                        cm.col = cm.col.saturating_neg();
                                     }
                                     ref_diff_mvs[list][ref_diff_count[list]] = cm;
                                     ref_diff_count[list] += 1;
@@ -966,8 +970,8 @@ pub(crate) fn find_mv_stack(
                             if hdr.ref_frame_sign_bias[cand_ref as usize]
                                 != hdr.ref_frame_sign_bias[ref_frame[0] as usize]
                             {
-                                cm.row = -cm.row;
-                                cm.col = -cm.col;
+                                cm.row = cm.row.saturating_neg();
+                                cm.col = cm.col.saturating_neg();
                             }
                             let exists =
                                 b.ref_stack_mv[..b.num_mv_found].iter().any(|e| e[0] == cm);

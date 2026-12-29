@@ -8,6 +8,7 @@ use crate::enums::{
     SGRPROJ_RECIP_BITS, SGRPROJ_RST_BITS, SGRPROJ_SGR_BITS, SUPERRES_NUM, WIENER_COEFF_BITS,
 };
 use crate::frame::{MiInfo, RestorationUnit};
+use crate::managed::{Error, Result};
 use crate::obu::{FrameHeader, SequenceHeader};
 use crate::tables_gen::{
     CDEF_DIRECTIONS, CDEF_PRI_TAPS, CDEF_SEC_TAPS, CDEF_UV_DIR, DIV_TABLE, SGR_PARAMS, TX_HEIGHT,
@@ -15,6 +16,28 @@ use crate::tables_gen::{
 };
 
 const SGRPROJ_MTABLE_BITS: u8 = 20;
+
+fn try_clone_planes(planes: &[Vec<u16>; 3]) -> Result<[Vec<u16>; 3]> {
+    let clone_one = |src: &[u16]| -> Result<Vec<u16>> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(src.len())
+            .map_err(|_| Error::OutOfMemory)?;
+        out.extend_from_slice(src);
+        Ok(out)
+    };
+    Ok([
+        clone_one(&planes[0])?,
+        clone_one(&planes[1])?,
+        clone_one(&planes[2])?,
+    ])
+}
+
+fn try_i32_zeroed(len: usize) -> Result<Vec<i32>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| Error::OutOfMemory)?;
+    out.resize(len, 0);
+    Ok(out)
+}
 
 /// Helper to compute per-MI loop filter level (Section 7.14.3).
 pub(crate) fn compute_lf_level(
@@ -571,9 +594,9 @@ pub(crate) fn apply_cdef(
     hdr: &FrameHeader,
     seq: &SequenceHeader,
     mi_grid: &[MiInfo],
-) {
+) -> Result<()> {
     if !seq.enable_cdef || hdr.coded_lossless || hdr.allow_intrabc {
-        return;
+        return Ok(());
     }
     let has_any = (0..(1_usize << hdr.cdef_bits)).any(|i| {
         hdr.cdef_y_pri_strength[i] != 0
@@ -582,11 +605,11 @@ pub(crate) fn apply_cdef(
             || hdr.cdef_uv_sec_strength[i] != 0
     });
     if !has_any {
-        return;
+        return Ok(());
     }
     let bd = seq.bit_depth;
     let shift = bd - 8;
-    let src_copy: [Vec<u16>; 3] = [planes[0].clone(), planes[1].clone(), planes[2].clone()];
+    let src_copy = try_clone_planes(planes)?;
     let mi_cols = hdr.mi_cols;
     let mi_rows = hdr.mi_rows;
 
@@ -716,6 +739,7 @@ pub(crate) fn apply_cdef(
         }
         r_mi += 2;
     }
+    Ok(())
 }
 
 /// Applies horizontal superres upsampling (Section 7.16).
@@ -777,12 +801,12 @@ pub(crate) fn apply_loop_restoration(
     lr_units: &[Vec<RestorationUnit>; 3],
     lr_cols: [usize; 3],
     lr_rows: [usize; 3],
-) {
+) -> Result<()> {
     if !hdr.uses_lr || hdr.all_lossless || hdr.allow_intrabc {
-        return;
+        return Ok(());
     }
     let bd = seq.bit_depth;
-    let cdef_copy: [Vec<u16>; 3] = [planes[0].clone(), planes[1].clone(), planes[2].clone()];
+    let cdef_copy = try_clone_planes(planes)?;
     for plane in 0..seq.num_planes {
         if hdr.frame_restoration_type[plane] == 0 {
             continue;
@@ -877,7 +901,10 @@ pub(crate) fn apply_loop_restoration(
                             let offset = 1_i32 << (bd + WIENER_COEFF_BITS as u8 - inter_r0 - 1);
                             let limit =
                                 (1_i32 << (bd + 1 + WIENER_COEFF_BITS as u8 - inter_r0)) - 1;
-                            let mut inter = vec![0_i32; (h + 6) * w];
+                            let inter_len = (h + 6)
+                                .checked_mul(w)
+                                .ok_or_else(|| Error::limit("wiener scratch overflow"))?;
+                            let mut inter = try_i32_zeroed(inter_len)?;
                             for i in 0..(h + 6) {
                                 let yy = y as isize + i as isize - 3;
                                 for j in 0..w {
@@ -913,7 +940,7 @@ pub(crate) fn apply_loop_restoration(
                                 unit.sgr_set,
                                 0,
                                 bd,
-                            );
+                            )?;
                             let f1 = box_filter(
                                 &get_src,
                                 src_cdef,
@@ -925,7 +952,7 @@ pub(crate) fn apply_loop_restoration(
                                 unit.sgr_set,
                                 1,
                                 bd,
-                            );
+                            )?;
                             let w0 = unit.sgr_xqd[0];
                             let w1 = unit.sgr_xqd[1];
                             let w2 = (1_i32 << SGRPROJ_PRJ_BITS) - w0 - w1;
@@ -959,6 +986,7 @@ pub(crate) fn apply_loop_restoration(
             }
         }
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments, reason = "AV1 Section 7.17.5 box filter")]
@@ -973,11 +1001,11 @@ fn box_filter<F: Fn(isize, isize) -> u16>(
     set: usize,
     pass: usize,
     bd: u8,
-) -> Vec<i32> {
+) -> Result<Vec<i32>> {
     let r = SGR_PARAMS[set][pass * 2] as usize;
     let eps = SGR_PARAMS[set][pass * 2 + 1];
     if r == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let n = ((2 * r + 1) * (2 * r + 1)) as i64;
     let n2e = n * n * i64::from(eps);
@@ -985,8 +1013,11 @@ fn box_filter<F: Fn(isize, isize) -> u16>(
     let one_over_n = ((1_i64 << SGRPROJ_RECIP_BITS) + n / 2) / n;
     let bw = w + 2;
     let bh = h + 2;
-    let mut a_arr = vec![0_i32; bh * bw];
-    let mut b_arr = vec![0_i32; bh * bw];
+    let ab_len = bh
+        .checked_mul(bw)
+        .ok_or_else(|| Error::limit("SGR box filter scratch overflow"))?;
+    let mut a_arr = try_i32_zeroed(ab_len)?;
+    let mut b_arr = try_i32_zeroed(ab_len)?;
     let bd_shift = bd - 8;
     for i in 0..bh {
         let iy = y0 as isize + i as isize - 1;
@@ -1023,7 +1054,10 @@ fn box_filter<F: Fn(isize, isize) -> u16>(
             }
         }
     }
-    let mut out = vec![0_i32; h * w];
+    let out_len = h
+        .checked_mul(w)
+        .ok_or_else(|| Error::limit("SGR box filter output overflow"))?;
+    let mut out = try_i32_zeroed(out_len)?;
     for i in 0..h {
         let abs_y = y0 + i;
         let shift = if pass == 0 && (abs_y & 1) != 0 {
@@ -1062,5 +1096,5 @@ fn box_filter<F: Fn(isize, isize) -> u16>(
             }
         }
     }
-    out
+    Ok(out)
 }

@@ -9,7 +9,10 @@ use crate::enums::{
     REF_SCALE_SHIFT, SCALE_SUBPEL_BITS, SUBPEL_BITS, WEDGE_HORIZONTAL, WEDGE_OBLIQUE27,
     WEDGE_OBLIQUE63, WEDGE_OBLIQUE117, WEDGE_OBLIQUE153, WEDGE_VERTICAL, get_plane_residual_size,
 };
-use crate::frame::{DecodedFrame, MiInfo, MotionVector, clip_coord, get_relative_dist};
+use crate::frame::{
+    DecodedFrame, MiInfo, MotionVector, clip_coord, get_relative_dist, validate_ref_slot,
+};
+use crate::managed::{Error, Result};
 use crate::obu::{FrameHeader, SequenceHeader};
 use crate::tables_gen::{
     II_WEIGHTS_1D, MI_HEIGHT_LOG2, MI_WIDTH_LOG2, NUM_4X4_BLOCKS_HIGH, NUM_4X4_BLOCKS_WIDE,
@@ -118,11 +121,11 @@ pub(crate) fn convolve_block(
     bit_depth: u8,
     inter_scratch: &mut Vec<i32>,
     out: &mut [i32],
-) {
+) -> Result<()> {
     let (pw, ph, stride) = ref_frame.plane_dims(plane);
     let Some(src) = ref_frame.plane(plane) else {
         out[..w * h].fill(0);
-        return;
+        return Ok(());
     };
     let (r0, r1, _post) = inter_round(is_compound, bit_depth);
     let fh_idx = if w <= 4 {
@@ -148,8 +151,16 @@ pub(crate) fn convolve_block(
         >> SCALE_SUBPEL_BITS)
         .max(0) as usize
         + 8;
-    let need = inter_h * w;
+    let need = inter_h
+        .checked_mul(w)
+        .ok_or_else(|| Error::limit("inter convolution scratch overflow"))?;
+    if need > 1_048_576 {
+        return Err(Error::limit("inter convolution scratch exceeds 4 MiB cap"));
+    }
     if inter_scratch.len() < need {
+        inter_scratch
+            .try_reserve_exact(need - inter_scratch.len())
+            .map_err(|_| Error::OutOfMemory)?;
         inter_scratch.resize(need, 0);
     }
     let y_base_i = (start_y >> SCALE_SUBPEL_BITS) as isize;
@@ -188,6 +199,7 @@ pub(crate) fn convolve_block(
             out[r * w + c] = round2_i32(s, r1);
         }
     }
+    Ok(())
 }
 
 /// Section 7.11.3.5 affine warp block prediction (`block_warp`) for one 8x8 tile `(i8_idx, j8_idx)`.
@@ -537,7 +549,7 @@ pub(crate) fn apply_obmc(
     dst_stride: usize,
     inter_scratch: &mut Vec<i32>,
     obmc_pred: &mut [i32],
-) {
+) -> Result<()> {
     let cols = hdr.mi_cols;
     let bd = seq.bit_depth;
     let p_bsize = get_plane_residual_size(bsize, plane, seq.subsampling_x, seq.subsampling_y);
@@ -562,7 +574,7 @@ pub(crate) fn apply_obmc(
                 let ref_idx =
                     usize::from(hdr.ref_frame_idx[info.ref_frame[0] as usize - LAST_FRAME]);
                 let slot = &refs[ref_idx];
-                if let Some(rf) = &slot.frame {
+                if let Ok(rf) = validate_ref_slot(slot, hdr.frame_width, hdr.frame_height, seq) {
                     let (sx, sy, stx, sty) = mv_scaling(
                         slot.upscaled_width,
                         slot.frame_height,
@@ -589,7 +601,7 @@ pub(crate) fn apply_obmc(
                         bd,
                         inter_scratch,
                         obmc_pred,
-                    );
+                    )?;
                     for i in 0..pred_h {
                         let m = i32::from(mask[i]);
                         for j in 0..pred_w {
@@ -599,6 +611,10 @@ pub(crate) fn apply_obmc(
                             dst[idx] = round2_i32(m * cur + (64 - m) * op, 6) as u16;
                         }
                     }
+                } else {
+                    return Err(Error::invalid(
+                        "OBMC above neighbor references invalid slot",
+                    ));
                 }
             }
             x4 += step4;
@@ -625,7 +641,7 @@ pub(crate) fn apply_obmc(
                 let ref_idx =
                     usize::from(hdr.ref_frame_idx[info.ref_frame[0] as usize - LAST_FRAME]);
                 let slot = &refs[ref_idx];
-                if let Some(rf) = &slot.frame {
+                if let Ok(rf) = validate_ref_slot(slot, hdr.frame_width, hdr.frame_height, seq) {
                     let (sx, sy, stx, sty) = mv_scaling(
                         slot.upscaled_width,
                         slot.frame_height,
@@ -652,7 +668,7 @@ pub(crate) fn apply_obmc(
                         bd,
                         inter_scratch,
                         obmc_pred,
-                    );
+                    )?;
                     for i in 0..pred_h {
                         for j in 0..pred_w {
                             let m = i32::from(mask[j]);
@@ -662,9 +678,12 @@ pub(crate) fn apply_obmc(
                             dst[idx] = round2_i32(m * cur + (64 - m) * op, 6) as u16;
                         }
                     }
+                } else {
+                    return Err(Error::invalid("OBMC left neighbor references invalid slot"));
                 }
             }
             y4 += step4;
         }
     }
+    Ok(())
 }

@@ -3,6 +3,7 @@
 //! overlap blending, and exact spec PRNG).
 
 use crate::bits::{clip1, clip3_i32, round2_i32};
+use crate::enums::MAX_FRAME_BUFFER_BYTES;
 use crate::managed::{Error, Result};
 use crate::obu::FilmGrainParams;
 use crate::tables_gen::GAUSSIAN_SEQUENCE;
@@ -241,6 +242,17 @@ pub(crate) fn apply_film_grain(
         h_uv.checked_mul(w_uv)
             .ok_or_else(|| Error::limit("film grain chroma buffer overflow"))?
     };
+    let grain_bytes = y_img_len
+        .checked_add(
+            uv_img_len
+                .checked_mul(2)
+                .ok_or_else(|| Error::limit("film grain chroma total overflow"))?,
+        )
+        .and_then(|s| s.checked_mul(std::mem::size_of::<i32>()))
+        .ok_or_else(|| Error::limit("film grain byte budget overflow"))?;
+    if u64::try_from(grain_bytes).unwrap_or(u64::MAX) > MAX_FRAME_BUFFER_BYTES {
+        return Err(Error::limit("film grain scratch exceeds 1 GiB cap"));
+    }
     let mut noise_stripe_prev: [Vec<i32>; 3] = [
         alloc_i32_zeroed(y_stripe_len)?,
         alloc_i32_zeroed(uv_stripe_len)?,

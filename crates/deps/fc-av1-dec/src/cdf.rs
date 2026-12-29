@@ -106,6 +106,11 @@ impl<'a> SymbolDecoder<'a> {
         self.symbol_value =
             padded_data ^ ((self.symbol_value.wrapping_add(1) << bits).wrapping_sub(1));
         self.symbol_max_bits -= i64::from(bits);
+        // `symbol_max_bits` only decreases; once below -14, `exit_symbol()` is
+        // guaranteed to fail, so abort early instead of zero-decoding the tile.
+        if self.symbol_max_bits < -14 {
+            return Err(Error::invalid("symbol decoder overread past trailing bits"));
+        }
 
         if !self.disable_cdf_update {
             let count = cdf[n];
@@ -174,6 +179,9 @@ impl<'a> SymbolDecoder<'a> {
         self.symbol_value =
             padded_data ^ ((self.symbol_value.wrapping_add(1) << bits).wrapping_sub(1));
         self.symbol_max_bits -= i64::from(bits);
+        if self.symbol_max_bits < -14 {
+            return Err(Error::invalid("symbol decoder overread past trailing bits"));
+        }
         Ok(symbol)
     }
 

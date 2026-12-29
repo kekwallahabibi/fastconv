@@ -100,11 +100,22 @@ fn parse_config() -> fc_avif_parse::DecodeConfig {
 }
 
 #[cfg(feature = "img-avif-dec")]
-fn decoder_settings() -> Rav1dSettings {
+fn decoder_settings(width: u32, height: u32, frame_memory_limit: u64) -> Rav1dSettings {
+    let max_pixels = frame_memory_limit
+        .min(ANIM_MEMORY_LIMIT)
+        .min(128 * 1024 * 1024);
+    // AV1 encoders pad coded frame dimensions up to a multiple of the
+    // macroblock/superblock size while ISOBMFF `ispe` records the cropped
+    // display size, so allow one 128-px superblock of padding without
+    // reopening the full 128M-pixel bomb window for tiny containers.
+    let padded_w = u64::from(width.saturating_add(127) & !127);
+    let padded_h = u64::from(height.saturating_add(127) & !127);
+    let padded_pixels = padded_w.saturating_mul(padded_h).max(1);
+    let limit = padded_pixels.min(max_pixels);
     Rav1dSettings {
         threads: 1,
         max_frame_delay: 1,
-        frame_size_limit: 128 * 1024 * 1024,
+        frame_size_limit: u32::try_from(limit).unwrap_or(128 * 1024 * 1024),
     }
 }
 
@@ -323,8 +334,11 @@ fn fill_plane8(
 ) {
     for (y, row) in src.rows().take(rows).enumerate() {
         let start = y.saturating_mul(stride);
-        if let Some(out) = into.get_mut(start..start.saturating_add(width)) {
-            out.copy_from_slice(&row[..width]);
+        if let (Some(src_row), Some(out)) = (
+            row.get(..width),
+            into.get_mut(start..start.saturating_add(width)),
+        ) {
+            out.copy_from_slice(src_row);
         }
     }
 }
@@ -367,12 +381,36 @@ fn convert_frame(
     out_height: u32,
     dst: &mut [u8],
 ) -> Result<(), PipelineError> {
-    let coded_width = usize::try_from(frame.width())
-        .map_err(|_| decode_error(path, "AVIF width overflows usize"))?;
     let out_w = usize::try_from(out_width)
         .map_err(|_| decode_error(path, "AVIF display width overflows usize"))?;
     let out_h = usize::try_from(out_height)
         .map_err(|_| decode_error(path, "AVIF display height overflows usize"))?;
+    if frame.width() < out_width || frame.height() < out_height {
+        return Err(decode_error(
+            path,
+            format!(
+                "AVIF coded dimensions {}x{} are smaller than container {}x{}",
+                frame.width(),
+                frame.height(),
+                out_width,
+                out_height
+            ),
+        ));
+    }
+    if let Some(alpha) = alpha_frame
+        && (alpha.width() < out_width || alpha.height() < out_height)
+    {
+        return Err(decode_error(
+            path,
+            format!(
+                "AVIF alpha dimensions {}x{} are smaller than container {}x{}",
+                alpha.width(),
+                alpha.height(),
+                out_width,
+                out_height
+            ),
+        ));
+    }
     let needed = byte_len(out_width, out_height, channels)?;
     if dst.len() < needed {
         return Err(decode_error(path, "AVIF output buffer is too small"));
@@ -396,13 +434,7 @@ fn convert_frame(
         u32::try_from(stride).map_err(|_| decode_error(path, "AVIF stride overflow"))?;
     match frame.planes() {
         Rav1dPlanes::Depth8(planes) => {
-            fill_plane8(
-                &planes.y(),
-                coded_width.min(out_w),
-                out_h,
-                stride,
-                &mut scratch.y,
-            );
+            fill_plane8(&planes.y(), out_w, out_h, stride, &mut scratch.y);
             if let Some(plane) = planes.u() {
                 fill_plane8(&plane, cw, ch, stride, &mut scratch.u);
             } else {
@@ -419,14 +451,7 @@ fn convert_frame(
             }
         }
         Rav1dPlanes::Depth16(planes) => {
-            fill_plane16(
-                &planes.y(),
-                coded_width.min(out_w),
-                out_h,
-                stride,
-                bit_depth,
-                &mut scratch.y,
-            );
+            fill_plane16(&planes.y(), out_w, out_h, stride, bit_depth, &mut scratch.y);
             if let Some(plane) = planes.u() {
                 fill_plane16(&plane, cw, ch, stride, bit_depth, &mut scratch.u);
             } else {
@@ -589,18 +614,16 @@ fn convert_frame(
         },
     };
     converted.map_err(|err| decode_error(path, format!("AVIF colour conversion failed: {err}")))?;
-    if let Some(alpha) = alpha_frame {
+    if let Some(alpha) = alpha_frame
+        && channels == 4
+    {
         match alpha.planes() {
-            Rav1dPlanes::Depth8(planes) => fill_plane8(
-                &planes.y(),
-                coded_width.min(out_w),
-                out_h,
-                stride,
-                &mut scratch.alpha,
-            ),
+            Rav1dPlanes::Depth8(planes) => {
+                fill_plane8(&planes.y(), out_w, out_h, stride, &mut scratch.alpha);
+            }
             Rav1dPlanes::Depth16(planes) => fill_plane16(
                 &planes.y(),
-                coded_width.min(out_w),
+                out_w,
                 out_h,
                 stride,
                 alpha.bit_depth(),
@@ -645,19 +668,9 @@ fn next_frame(
     decoder: &mut Rav1dDecoder,
     path: &Path,
 ) -> Result<Option<Rav1dFrame>, PipelineError> {
-    match decoder.decode(&[]) {
-        Ok(Some(frame)) => return Ok(Some(frame)),
-        Ok(None) => {}
-        Err(err) => return Err(decode_error(path, format!("AV1 decode failed: {err}"))),
-    }
-    for _ in 0..10_000 {
-        match decoder.get_frame() {
-            Ok(Some(frame)) => return Ok(Some(frame)),
-            Ok(None) => std::thread::yield_now(),
-            Err(err) => return Err(decode_error(path, format!("AV1 decode failed: {err}"))),
-        }
-    }
-    Err(decode_error(path, "AV1 decoder did not produce a frame"))
+    decoder
+        .get_frame()
+        .map_err(|err| decode_error(path, format!("AV1 decode failed: {err}")))
 }
 
 /// The AVIF streaming state machine: box parse, two persistent decoders and
@@ -729,14 +742,13 @@ where
         .map_err(|_| decode_error(path, "AVIF pixel buffer allocation failed"))?;
     pixel_buf.resize(needed, 0);
     let mut scratch = PlaneScratch::default();
-    let mut color_decoder = Rav1dDecoder::with_settings(decoder_settings())
+    let settings = decoder_settings(width, height, frame_memory_limit);
+    let mut color_decoder = Rav1dDecoder::with_settings(settings.clone())
         .map_err(|err| decode_error(path, format!("failed to create AV1 decoder: {err}")))?;
     let mut alpha_decoder = if has_alpha {
-        Some(
-            Rav1dDecoder::with_settings(decoder_settings()).map_err(|err| {
-                decode_error(path, format!("failed to create AV1 alpha decoder: {err}"))
-            })?,
-        )
+        Some(Rav1dDecoder::with_settings(settings).map_err(|err| {
+            decode_error(path, format!("failed to create AV1 alpha decoder: {err}"))
+        })?)
     } else {
         None
     };
@@ -755,20 +767,24 @@ where
                     "animated AVIF exceeds the decoded byte budget",
                 ));
             }
-            let primary = color_decoder
+            let primary = match color_decoder
                 .decode(frame.data)
                 .map_err(|err| decode_error(path, format!("AV1 frame decode failed: {err}")))?
-                .or_else(|| next_frame(&mut color_decoder, path).ok().flatten())
-                .ok_or_else(|| decode_error(path, "AV1 decoder produced no frame"))?;
+            {
+                Some(frame) => frame,
+                None => next_frame(&mut color_decoder, path)?
+                    .ok_or_else(|| decode_error(path, "AV1 decoder produced no frame"))?,
+            };
             let alpha = match (&mut alpha_decoder, &frame.alpha_data) {
                 (Some(decoder), Some(data)) => Some(
-                    decoder
-                        .decode(data)
-                        .map_err(|err| {
-                            decode_error(path, format!("AV1 alpha decode failed: {err}"))
-                        })?
-                        .or_else(|| next_frame(decoder, path).ok().flatten())
-                        .ok_or_else(|| decode_error(path, "AV1 alpha decoder produced no frame"))?,
+                    match decoder.decode(data).map_err(|err| {
+                        decode_error(path, format!("AV1 alpha decode failed: {err}"))
+                    })? {
+                        Some(frame) => frame,
+                        None => next_frame(decoder, path)?.ok_or_else(|| {
+                            decode_error(path, "AV1 alpha decoder produced no frame")
+                        })?,
+                    },
                 ),
                 _ => None,
             };
@@ -808,18 +824,24 @@ where
         let alpha_data = parser
             .alpha_data()
             .map_err(|err| decode_error(path, format!("invalid AVIF alpha item: {err}")))?;
-        let primary = color_decoder
+        let primary = match color_decoder
             .decode(data)
             .map_err(|err| decode_error(path, format!("AV1 decode failed: {err}")))?
-            .or_else(|| next_frame(&mut color_decoder, path).ok().flatten())
-            .ok_or_else(|| decode_error(path, "AV1 decoder produced no still frame"))?;
+        {
+            Some(frame) => frame,
+            None => next_frame(&mut color_decoder, path)?
+                .ok_or_else(|| decode_error(path, "AV1 decoder produced no still frame"))?,
+        };
         let alpha = match (&mut alpha_decoder, alpha_data.as_ref()) {
             (Some(decoder), Some(data)) => Some(
-                decoder
+                match decoder
                     .decode(data)
                     .map_err(|err| decode_error(path, format!("AV1 alpha decode failed: {err}")))?
-                    .or_else(|| next_frame(decoder, path).ok().flatten())
-                    .ok_or_else(|| decode_error(path, "AV1 alpha decoder produced no frame"))?,
+                {
+                    Some(frame) => frame,
+                    None => next_frame(decoder, path)?
+                        .ok_or_else(|| decode_error(path, "AV1 alpha decoder produced no frame"))?,
+                },
             ),
             _ => None,
         };

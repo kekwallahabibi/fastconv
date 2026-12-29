@@ -232,7 +232,12 @@ pub(crate) fn parse_sequence_header(payload: &[u8]) -> Result<SequenceHeader> {
     } else {
         let present = br.read_bool()?;
         if present {
-            (true, br.read_u8(4)?, br.read_u8(3)?)
+            let delta_minus_2 = br.read_u8(4)?;
+            let add_minus_1 = br.read_u8(3)?;
+            if delta_minus_2 + 2 + add_minus_1 + 1 > 16 {
+                return Err(Error::invalid("frame_id_length exceeds 16 bits"));
+            }
+            (true, delta_minus_2, add_minus_1)
         } else {
             (false, 0, 0)
         }
@@ -975,12 +980,13 @@ pub(crate) fn parse_frame_header(
     // Load prior loop-filter deltas and segmentation features from primary ref
     if hdr.primary_ref_frame != PRIMARY_REF_NONE {
         let slot = usize::from(hdr.ref_frame_idx[usize::from(hdr.primary_ref_frame)]);
-        if refs[slot].valid {
-            hdr.loop_filter_ref_deltas = refs[slot].saved_lf_ref_deltas;
-            hdr.loop_filter_mode_deltas = refs[slot].saved_lf_mode_deltas;
-            hdr.feature_enabled = refs[slot].saved_feature_enabled;
-            hdr.feature_data = refs[slot].saved_feature_data;
+        if !refs[slot].valid {
+            return Err(Error::invalid("primary_ref_frame references empty slot"));
         }
+        hdr.loop_filter_ref_deltas = refs[slot].saved_lf_ref_deltas;
+        hdr.loop_filter_mode_deltas = refs[slot].saved_lf_mode_deltas;
+        hdr.feature_enabled = refs[slot].saved_feature_enabled;
+        hdr.feature_data = refs[slot].saved_feature_data;
     }
 
     parse_tile_info(&mut br, seq, &mut hdr)?;
@@ -1216,6 +1222,9 @@ fn parse_tile_info(
         let mut widest_sb = 0_usize;
         let mut start_sb = 0_usize;
         while start_sb < sb_cols {
+            if hdr.mi_col_starts.len() >= MAX_TILE_COLS {
+                return Err(Error::invalid("tile_cols exceeds 64"));
+            }
             hdr.mi_col_starts.push(start_sb << sb_shift);
             let max_w = (sb_cols - start_sb).min(max_tile_width_sb);
             let size_sb = br.read_ns(max_w as u32)? as usize + 1;
@@ -1233,6 +1242,9 @@ fn parse_tile_info(
         let max_tile_h_sb = (max_area_sb / widest_sb.max(1)).max(1);
         let mut start_sb = 0_usize;
         while start_sb < sb_rows {
+            if hdr.mi_row_starts.len() >= MAX_TILE_ROWS {
+                return Err(Error::invalid("tile_rows exceeds 64"));
+            }
             hdr.mi_row_starts.push(start_sb << sb_shift);
             let max_h = (sb_rows - start_sb).min(max_tile_h_sb);
             let size_sb = br.read_ns(max_h as u32)? as usize + 1;
@@ -1241,6 +1253,14 @@ fn parse_tile_info(
         hdr.mi_row_starts.push(hdr.mi_rows);
         hdr.tile_rows = hdr.mi_row_starts.len() - 1;
         hdr.tile_rows_log2 = tile_log2(1, hdr.tile_rows as u32);
+    }
+
+    if hdr.tile_cols == 0
+        || hdr.tile_rows == 0
+        || hdr.tile_cols > MAX_TILE_COLS
+        || hdr.tile_rows > MAX_TILE_ROWS
+    {
+        return Err(Error::invalid("tile grid exceeds AV1 spec limits"));
     }
 
     if hdr.tile_cols_log2 > 0 || hdr.tile_rows_log2 > 0 {
@@ -1768,6 +1788,9 @@ fn parse_film_grain_params(
     };
     if !update {
         let ref_idx = usize::from(br.read_u8(3)?);
+        if !refs[ref_idx].valid {
+            return Err(Error::invalid("film grain references empty slot"));
+        }
         let mut fg = refs[ref_idx].film_grain.clone();
         fg.grain_seed = seed;
         hdr.film_grain = fg;
@@ -1986,7 +2009,11 @@ pub(crate) fn parse_tile_group<'a>(
     }
     br.byte_alignment()?;
     let mut sz = payload.len().saturating_sub(br.byte_pos());
-    let mut tiles = Vec::with_capacity(tg_end - tg_start + 1);
+    let count = tg_end - tg_start + 1;
+    let mut tiles = Vec::new();
+    tiles
+        .try_reserve_exact(count)
+        .map_err(|_| Error::OutOfMemory)?;
     for tile_num in tg_start..=tg_end {
         let tile_size = if tile_num == tg_end {
             sz

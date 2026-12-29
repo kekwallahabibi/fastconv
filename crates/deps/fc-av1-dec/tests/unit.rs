@@ -124,4 +124,39 @@ fn settings_threads_zero_accepted_and_max_frame_delay_validated() {
         max_frame_delay: 1,
     };
     assert!(Decoder::with_settings(auto).is_ok());
+    let bad = Settings {
+        threads: 1,
+        frame_size_limit: 0,
+        max_frame_delay: 65,
+    };
+    assert!(matches!(
+        Decoder::with_settings(bad),
+        Err(Error::InvalidSettings(_))
+    ));
+}
+
+#[test]
+fn flush_resets_sequence_and_frame_id_length_is_capped() -> fc_av1_dec::Result<()> {
+    let mut decoder = Decoder::new()?;
+    assert!(decoder.decode(PHOTO_8X8_OBU)?.is_some());
+    assert!(decoder.flush()?.is_empty());
+    // Frame OBU alone (offset 9: 0x32, size 24) must fail after flush cleared sequence header.
+    let frame_only = &PHOTO_8X8_OBU[9..];
+    assert_eq!(frame_only[0], 0x32);
+    assert!(matches!(
+        decoder.decode(frame_only),
+        Err(Error::InvalidData(msg)) if msg.contains("sequence header")
+    ));
+
+    // SequenceHeader with frame_id_numbers_present_flag=1, delta=15 (17), add=7 (8) -> len=25 > 16.
+    // Bits: profile(3)=0, still(1)=0, rsh(1)=0, timing(1)=0, idd(1)=0, op_cnt(5)=0,
+    // op_idc(12)=0, level(5)=0, fw_bits(4)=0, fh_bits(4)=0, max_w(1)=0, max_h(1)=0,
+    // fid_present(1)=1 (bit 39), delta(4)=15 (bits 40..43), add(3)=7 (bits 44..46).
+    let bad_fid = &[0x0A, 0x06, 0x00, 0x00, 0x00, 0x00, 0x01, 0xFE];
+    let mut d2 = Decoder::new()?;
+    assert!(matches!(
+        d2.decode(bad_fid),
+        Err(Error::InvalidData(msg)) if msg.contains("frame_id_length")
+    ));
+    Ok(())
 }
