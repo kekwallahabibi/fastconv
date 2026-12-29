@@ -1411,6 +1411,7 @@ pub fn encode_vardct_with_options(
         budget.release_vec(lf_meta_counts);
         drop(mod_stream);
         budget.release(mod_table_bytes);
+        budget.clamp_bw(&mut sec, config.max_output_bytes, sec_charged);
         // HfGlobal
         sec.write_bool(true); // dequant all_default
         // num_histograms = 1 -> 0 bits for single group
@@ -1440,6 +1441,7 @@ pub fn encode_vardct_with_options(
         budget.release_vec(ac_uint_cfgs);
         drop(ac_stream);
         budget.release(ac_table_bytes);
+        budget.clamp_bw(&mut sec, config.max_output_bytes, sec_charged);
         let (sec_bytes, _) = budget.finalize_bw(sec, sec_charged, "VarDCT section buffer")?;
         budget.clamp_bw(&mut out, config.max_output_bytes, out_charged);
         write_toc(&mut out, &[sec_bytes.len()])?;
@@ -1476,6 +1478,11 @@ pub fn encode_vardct_with_options(
         &mut budget,
     )?;
     budget.release_vec(mod_token_slices);
+    budget.clamp_bw(
+        &mut lf_global_bw,
+        config.max_output_bytes,
+        lf_global_charged,
+    );
     if has_alpha {
         local_mod_hdr.write(&mut lf_global_bw)?;
     }
@@ -1546,6 +1553,7 @@ pub fn encode_vardct_with_options(
     budget.release_vec(ac_token_slices);
     budget.release_vec(ac_ctx_map);
     budget.release_vec(ac_uint_cfgs);
+    budget.clamp_bw(&mut hf_global_bw, hf_global_limit, hf_global_charged);
     let (hf_global_bytes, _) =
         budget.finalize_bw(hf_global_bw, hf_global_charged, "HfGlobal section")?;
     used = used
@@ -1740,6 +1748,46 @@ mod tests {
         stream.write_tokens(&tokens, &mut bw, &mut bw_charged, out_limit, &mut budget)?;
         let headroom = budget.remaining();
         assert!(headroom >= chunk_scratch);
+        let extra = vec![0u8; headroom];
+        bw.append_aligned_bytes(&extra);
+        bw.check()?;
+        Ok(())
+    }
+
+    #[test]
+    fn write_global_tree_structure_restores_clamp_after_release() -> Result<()> {
+        let (retained, scratch) = entropy_header_bytes(true, 1)?;
+        let chunks = ans_chunks_scratch_bytes(5)?;
+        let peak = retained + scratch + chunks;
+        let out_limit = 64 * 1024;
+
+        let mut measure_bw = BitWriter::new(out_limit);
+        let mut measure_charged = 0usize;
+        let mut measure_budget = WorkingBudget::new(out_limit);
+        write_vardct_global_tree_structure(
+            true,
+            Predictor::Gradient,
+            &mut measure_bw,
+            &mut measure_charged,
+            out_limit,
+            &mut measure_budget,
+        )?;
+        let bw_cap = measure_bw.capacity();
+        assert!(bw_cap > 0);
+
+        let mut bw = BitWriter::new(out_limit);
+        let mut bw_charged = 0usize;
+        let mut budget = WorkingBudget::new(bw_cap + peak);
+        write_vardct_global_tree_structure(
+            true,
+            Predictor::Gradient,
+            &mut bw,
+            &mut bw_charged,
+            out_limit,
+            &mut budget,
+        )?;
+        let headroom = budget.remaining();
+        assert!(headroom >= peak);
         let extra = vec![0u8; headroom];
         bw.append_aligned_bytes(&extra);
         bw.check()?;
