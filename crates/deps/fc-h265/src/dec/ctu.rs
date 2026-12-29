@@ -19,8 +19,8 @@ use crate::dec::intra::{
 };
 use crate::dec::residual::{ResidualCtx, decode_residual_coding};
 use crate::dec::slice::{
-    NalHeader, NalUnitType, SliceHeader, SliceType, TileGrid, derive_poc, parse_slice_header,
-    peek_slice_pps_id,
+    NalHeader, NalUnitType, SliceHeader, SliceType, TileGrid, apply_rps, derive_poc,
+    parse_slice_header, peek_slice_pps_id,
 };
 use crate::dec::tables::ctx;
 use crate::dec::transform::{TransformCtx, derive_qp_chroma_prime, derive_qpy, reconstruct_tb};
@@ -55,6 +55,14 @@ struct PendingPic {
     complete: bool,
     /// Saved CABAC context state for dependent slice segments.
     saved_ctxs: Option<CabacContexts>,
+    /// Saved WPP row-sync CABAC snapshot captured after CTB column 1.
+    wpp_ctx: Option<CabacContexts>,
+    /// QP prediction state carried across dependent slice segments.
+    last_qp_y: i32,
+    last_qp_y_prev: i32,
+    last_is_cu_qp_delta_coded: bool,
+    last_cu_qp_delta_val: i32,
+    qg_qp_y_pred: i32,
 }
 
 /// Top-level HEVC pixel decoder.
@@ -70,6 +78,7 @@ pub struct Decoder {
     pending: Option<PendingPic>,
     first_pic_decoded: bool,
     flushed: bool,
+    unfinished_error: bool,
 }
 
 impl Default for Decoder {
@@ -93,6 +102,7 @@ impl Decoder {
             pending: None,
             first_pic_decoded: false,
             flushed: false,
+            unfinished_error: false,
         }
     }
 
@@ -117,9 +127,18 @@ impl Decoder {
     /// unsupported slice types, memory-limit violations, or truncated payloads.
     pub fn push_annexb(&mut self, data: &[u8], pts: Option<i64>) -> DecodeResult<()> {
         self.flushed = false;
+        self.unfinished_error = false;
         let nalus = annex_b_nalus(data);
         for nalu in nalus {
             let nh = NalHeader::parse(nalu)?;
+            if !matches!(
+                nh.nal_unit_type,
+                NalUnitType::VpsNut | NalUnitType::SpsNut | NalUnitType::PpsNut
+            ) && !nh.nal_unit_type.is_vcl()
+            {
+                // Skip AUD / SEI / EOS / EOB / filler NALs before copying RBSP.
+                continue;
+            }
             let rbsp = rbsp_from_nal(nalu)?;
             match nh.nal_unit_type {
                 NalUnitType::VpsNut => {
@@ -147,11 +166,12 @@ impl Decoder {
                     self.pps[id] = Some(pps);
                 }
                 t if t.is_vcl() => {
-                    self.decode_slice_nal(&rbsp, nh, pts)?;
+                    let raw_payload = nalu
+                        .get(2..)
+                        .ok_or(DecodeError::Truncated("NAL shorter than 2 bytes"))?;
+                    self.decode_slice_nal(raw_payload, &rbsp, nh, pts)?;
                 }
-                _ => {
-                    // AUD / SEI / EOS / EOB / filler NALs carry no pixels.
-                }
+                _ => {}
             }
         }
         Ok(())
@@ -162,11 +182,15 @@ impl Decoder {
     ///
     /// # Errors
     ///
-    /// Returns [`DecodeError::Again`] while more input is needed or
-    /// [`DecodeError::Eof`] after [`Self::flush`] has drained every picture.
+    /// Returns [`DecodeError::Again`] while more input is needed,
+    /// [`DecodeError::Truncated`] if [`Self::flush`] dropped an unfinished
+    /// picture, or [`DecodeError::Eof`] after every picture has drained.
     pub fn next_frame(&mut self) -> DecodeResult<Frame> {
         if let Some(frame) = self.dpb.pop_frame() {
             return Ok(frame);
+        }
+        if self.unfinished_error {
+            return Err(DecodeError::Truncated("unfinished picture at flush"));
         }
         if self.flushed {
             Err(DecodeError::Eof)
@@ -176,9 +200,14 @@ impl Decoder {
     }
 
     /// Marks end-of-stream and flushes all pending reordered pictures into the
-    /// output queue in ascending POC order.
+    /// output queue in ascending POC order. Any open picture missing its final
+    /// CTB is discarded and latched as a truncation error for
+    /// [`Self::next_frame`].
     pub fn flush(&mut self) {
         self.flushed = true;
+        if self.pending.take().is_some_and(|p| !p.complete) {
+            self.unfinished_error = true;
+        }
         self.dpb.flush_all_pending();
     }
 
@@ -188,32 +217,11 @@ impl Decoder {
     )]
     fn decode_slice_nal(
         &mut self,
+        raw_payload: &[u8],
         rbsp: &[u8],
         nh: NalHeader,
         pts: Option<i64>,
     ) -> DecodeResult<()> {
-        let target_pps_id = peek_slice_pps_id(rbsp, nh.nal_unit_type)?;
-        let pic_pps = self.pps[usize::from(target_pps_id)]
-            .as_ref()
-            .ok_or(DecodeError::MissingParameterSet)?
-            .clone();
-        let active_sps = self.sps[usize::from(pic_pps.sps_id)]
-            .as_ref()
-            .ok_or(DecodeError::MissingParameterSet)?
-            .clone();
-
-        if active_sps.chroma_format_idc != 1 || active_sps.separate_colour_plane_flag {
-            return Err(DecodeError::Unsupported("only 4:2:0 HEVC is supported"));
-        }
-        if !matches!(active_sps.bit_depth_luma, 8 | 10)
-            || !matches!(active_sps.bit_depth_chroma, 8 | 10)
-            || active_sps.bit_depth_luma != active_sps.bit_depth_chroma
-        {
-            return Err(DecodeError::Unsupported(
-                "only matching 8-bit or 10-bit HEVC is supported",
-            ));
-        }
-
         let is_first = rbsp.first().is_some_and(|&b| b & 0x80 != 0);
         if is_first {
             // If a previous picture never completed its final CTB, reject
@@ -221,6 +229,28 @@ impl Decoder {
             if self.pending.is_some() {
                 return Err(DecodeError::Invalid("incomplete previous picture"));
             }
+            let target_pps_id = peek_slice_pps_id(rbsp, nh.nal_unit_type)?;
+            let pic_pps = self.pps[usize::from(target_pps_id)]
+                .as_ref()
+                .ok_or(DecodeError::MissingParameterSet)?
+                .clone();
+            let active_sps = self.sps[usize::from(pic_pps.sps_id)]
+                .as_ref()
+                .ok_or(DecodeError::MissingParameterSet)?
+                .clone();
+
+            if active_sps.chroma_format_idc != 1 || active_sps.separate_colour_plane_flag {
+                return Err(DecodeError::Unsupported("only 4:2:0 HEVC is supported"));
+            }
+            if !matches!(active_sps.bit_depth_luma, 8 | 10)
+                || !matches!(active_sps.bit_depth_chroma, 8 | 10)
+                || active_sps.bit_depth_luma != active_sps.bit_depth_chroma
+            {
+                return Err(DecodeError::Unsupported(
+                    "only matching 8-bit or 10-bit HEVC is supported",
+                ));
+            }
+
             let mut sh = parse_slice_header(rbsp, nh, &active_sps, &pic_pps, None)?;
             if sh.slice_type != SliceType::I {
                 return Err(DecodeError::Unsupported("inter slices land in PR 3/4"));
@@ -244,6 +274,9 @@ impl Decoder {
                 no_rasl,
             );
             sh.poc = poc;
+            // Apply signaled RPS before accounting budget so unreferenced
+            // drained pictures are released before admitting the new picture.
+            let _ = apply_rps(&sh, &active_sps, &mut self.dpb);
 
             // Charge tile grid + cu_depth + estimated picture footprint against
             // the shared DPB budget BEFORE allocating the picture (R-MEM-01).
@@ -307,34 +340,47 @@ impl Decoder {
                 pending_tid0: (next_low, next_high),
                 complete: false,
                 saved_ctxs: None,
+                wpp_ctx: None,
+                last_qp_y: sh.slice_qp_y,
+                last_qp_y_prev: sh.slice_qp_y,
+                last_is_cu_qp_delta_coded: false,
+                last_cu_qp_delta_val: 0,
+                qg_qp_y_pred: sh.slice_qp_y,
             });
-            if let Err(err) = self.decode_slice_body(rbsp, &sh) {
+            if let Err(err) = self.decode_slice_body(raw_payload, rbsp, &sh) {
                 self.pending = None;
                 return Err(err);
             }
         } else {
-            let pending = self.pending.as_mut().ok_or(DecodeError::Invalid(
-                "continuation slice without first slice",
-            ))?;
-            let mut sh = parse_slice_header(
-                rbsp,
-                nh,
-                &pending.sps,
-                &pending.pps,
-                Some(&pending.prev_header),
-            )?;
-            if sh.slice_type != SliceType::I {
-                return Err(DecodeError::Unsupported("inter slices land in PR 3/4"));
-            }
-            if sh.slice_sao_luma || sh.slice_sao_chroma {
-                return Err(DecodeError::Unsupported("SAO lands in PR 3/4"));
-            }
-            sh.poc = pending.prev_header.poc;
-            if !sh.dependent_slice_segment {
-                pending.curr_slice_id = sh.slice_segment_address;
-                pending.prev_header = sh.clone();
-            }
-            if let Err(err) = self.decode_slice_body(rbsp, &sh) {
+            let result = (|| -> DecodeResult<()> {
+                let pending = self.pending.as_mut().ok_or(DecodeError::Invalid(
+                    "continuation slice without first slice",
+                ))?;
+                let target_pps_id = peek_slice_pps_id(rbsp, nh.nal_unit_type)?;
+                if target_pps_id != pending.pps.id {
+                    return Err(DecodeError::Invalid("continuation slice pps_id mismatch"));
+                }
+                let mut sh = parse_slice_header(
+                    rbsp,
+                    nh,
+                    &pending.sps,
+                    &pending.pps,
+                    Some(&pending.prev_header),
+                )?;
+                if sh.slice_type != SliceType::I {
+                    return Err(DecodeError::Unsupported("inter slices land in PR 3/4"));
+                }
+                if sh.slice_sao_luma || sh.slice_sao_chroma {
+                    return Err(DecodeError::Unsupported("SAO lands in PR 3/4"));
+                }
+                sh.poc = pending.prev_header.poc;
+                if !sh.dependent_slice_segment {
+                    pending.curr_slice_id = sh.slice_segment_address;
+                    pending.prev_header = sh.clone();
+                }
+                self.decode_slice_body(raw_payload, rbsp, &sh)
+            })();
+            if let Err(err) = result {
                 self.pending = None;
                 return Err(err);
             }
@@ -363,7 +409,12 @@ impl Decoder {
         clippy::too_many_lines,
         reason = "single slice-segment CTB loop coordinating tile and WPP entry points"
     )]
-    fn decode_slice_body(&mut self, rbsp: &[u8], sh: &SliceHeader) -> DecodeResult<()> {
+    fn decode_slice_body(
+        &mut self,
+        raw_payload: &[u8],
+        rbsp: &[u8],
+        sh: &SliceHeader,
+    ) -> DecodeResult<()> {
         let pending = self
             .pending
             .as_mut()
@@ -371,22 +422,15 @@ impl Decoder {
         let slice_data = rbsp
             .get(sh.data_byte_offset..)
             .ok_or(DecodeError::Truncated("slice data offset past RBSP"))?;
-        let mut ctxs = if sh.dependent_slice_segment {
-            pending.saved_ctxs.take().unwrap_or_else(|| {
-                CabacContexts::init(
-                    sh.slice_type.cabac_init_type(sh.cabac_init_flag),
-                    sh.slice_qp_y,
-                )
-            })
+        let rbsp_ep_offsets = if sh.entry_point_offsets.is_empty() {
+            Vec::new()
         } else {
-            CabacContexts::init(
-                sh.slice_type.cabac_init_type(sh.cabac_init_flag),
-                sh.slice_qp_y,
-            )
+            translate_entry_point_offsets(
+                raw_payload,
+                sh.data_byte_offset,
+                &sh.entry_point_offsets,
+            )?
         };
-
-        // Partition slice payload across entry_point_offsets when tiles are active.
-        let mut substream_start = 0_usize;
         let mut ep_idx = 0_usize;
         let mut cabac = CabacDecoder::new(slice_data)?;
 
@@ -406,21 +450,68 @@ impl Decoder {
         let ctb_size =
             usize::try_from(pending.sps.ctb_size).map_err(|_| DecodeError::Overflow("ctb_size"))?;
         let pic_w_ctbs = pending.tile_grid.pic_w_ctbs;
+        let wpp_enabled = pending.pps.entropy_coding_sync_enabled;
+        let init_type = sh.slice_type.cabac_init_type(sh.cabac_init_flag);
+        let start_tile = pending.tile_grid.tile_id_by_ts[ctb_ts];
+        let at_tile_start =
+            ctb_ts == 0 || pending.tile_grid.tile_id_by_ts[ctb_ts - 1] != start_tile;
+        let at_wpp_row_start = wpp_enabled && start_rs.is_multiple_of(pic_w_ctbs);
 
-        let mut slice_state = SliceDecodeState {
-            slice_id: pending.curr_slice_id,
-            tile_id: pending.tile_grid.tile_id_by_ts[ctb_ts],
-            qp_y: sh.slice_qp_y,
-            qp_y_prev: sh.slice_qp_y,
-            is_cu_qp_delta_coded: false,
-            cu_qp_delta_val: 0,
-            cb_qp_offset: sh.slice_cb_qp_offset,
-            cr_qp_offset: sh.slice_cr_qp_offset,
-            ctb_size,
+        let (mut ctxs, mut slice_state) = if at_tile_start {
+            pending.wpp_ctx = None;
+            (
+                CabacContexts::init(init_type, sh.slice_qp_y),
+                SliceDecodeState::fresh(pending.curr_slice_id, start_tile, sh, ctb_size),
+            )
+        } else if at_wpp_row_start {
+            let saved = pending.wpp_ctx.take();
+            let ctxs = match saved {
+                Some(s)
+                    if wpp_top_right_available(
+                        &pending.pic,
+                        start_rs,
+                        pic_w_ctbs,
+                        ctb_size,
+                        pending.curr_slice_id,
+                        start_tile,
+                    ) =>
+                {
+                    s
+                }
+                _ => CabacContexts::init(init_type, sh.slice_qp_y),
+            };
+            (
+                ctxs,
+                SliceDecodeState::fresh(pending.curr_slice_id, start_tile, sh, ctb_size),
+            )
+        } else if sh.dependent_slice_segment {
+            let ctxs = pending
+                .saved_ctxs
+                .take()
+                .unwrap_or_else(|| CabacContexts::init(init_type, sh.slice_qp_y));
+            (
+                ctxs,
+                SliceDecodeState {
+                    slice_id: pending.curr_slice_id,
+                    tile_id: start_tile,
+                    qp_y: pending.last_qp_y,
+                    qp_y_prev: pending.last_qp_y_prev,
+                    is_cu_qp_delta_coded: pending.last_is_cu_qp_delta_coded,
+                    cu_qp_delta_val: pending.last_cu_qp_delta_val,
+                    qg_qp_y_pred: pending.qg_qp_y_pred,
+                    cb_qp_offset: sh.slice_cb_qp_offset,
+                    cr_qp_offset: sh.slice_cr_qp_offset,
+                    ctb_size,
+                },
+            )
+        } else {
+            pending.wpp_ctx = None;
+            (
+                CabacContexts::init(init_type, sh.slice_qp_y),
+                SliceDecodeState::fresh(pending.curr_slice_id, start_tile, sh, ctb_size),
+            )
         };
 
-        let mut wpp_ctx: Option<CabacContexts> = None;
-        let wpp_enabled = pending.pps.entropy_coding_sync_enabled;
         let mut end_of_slice = false;
         while ctb_ts < total_ctbs {
             let raster_idx = pending.tile_grid.ts_to_rs[ctb_ts];
@@ -448,7 +539,7 @@ impl Decoder {
 
             // Snapshot CABAC probabilities after CTB column 1 for WPP row sync (§9.3.2.4).
             if wpp_enabled && ctb_col == 1 {
-                wpp_ctx = Some(ctxs.clone());
+                pending.wpp_ctx = Some(ctxs.clone());
             }
 
             end_of_slice = cabac.decode_terminate()? != 0;
@@ -460,54 +551,40 @@ impl Decoder {
                 let next_tile = pending.tile_grid.tile_id_by_ts[ctb_ts];
                 let next_rs = pending.tile_grid.ts_to_rs[ctb_ts];
                 let tile_break = next_tile != tile_id;
-                let wpp_row_break = wpp_enabled && (next_rs % pic_w_ctbs == 0);
+                let wpp_row_break = wpp_enabled && next_rs.is_multiple_of(pic_w_ctbs);
                 if tile_break || wpp_row_break {
-                    let offset = *sh
-                        .entry_point_offsets
+                    let substream_start = *rbsp_ep_offsets
                         .get(ep_idx)
                         .ok_or(DecodeError::Truncated("missing entry point offset"))?;
                     ep_idx += 1;
-                    substream_start = substream_start
-                        .checked_add(offset)
-                        .ok_or(DecodeError::Overflow("substream offset"))?;
                     let next_data = slice_data
                         .get(substream_start..)
                         .ok_or(DecodeError::Truncated("substream past RBSP"))?;
                     cabac = CabacDecoder::new(next_data)?;
                     if tile_break {
-                        ctxs.reinit(
-                            sh.slice_type.cabac_init_type(sh.cabac_init_flag),
-                            sh.slice_qp_y,
-                        );
-                        wpp_ctx = None;
-                    } else if let Some(saved) = wpp_ctx.take() {
-                        let tr_avail = pic_w_ctbs >= 2
-                            && next_rs >= pic_w_ctbs
-                            && pending
-                                .pic
-                                .grid4_idx(ctb_size, (next_rs / pic_w_ctbs - 1) * ctb_size)
-                                .is_some_and(|idx| {
-                                    let dbf = pending.pic.deblock[idx];
-                                    dbf.has(DBF_DECODED)
-                                        && dbf.slice_addr == pending.curr_slice_id
-                                        && dbf.tile_id == next_tile
-                                });
-                        if tr_avail {
+                        ctxs.reinit(init_type, sh.slice_qp_y);
+                        pending.wpp_ctx = None;
+                    } else if let Some(saved) = pending.wpp_ctx.take() {
+                        if wpp_top_right_available(
+                            &pending.pic,
+                            next_rs,
+                            pic_w_ctbs,
+                            ctb_size,
+                            pending.curr_slice_id,
+                            next_tile,
+                        ) {
                             ctxs = saved;
                         } else {
-                            ctxs.reinit(
-                                sh.slice_type.cabac_init_type(sh.cabac_init_flag),
-                                sh.slice_qp_y,
-                            );
+                            ctxs.reinit(init_type, sh.slice_qp_y);
                         }
                     } else {
-                        ctxs.reinit(
-                            sh.slice_type.cabac_init_type(sh.cabac_init_flag),
-                            sh.slice_qp_y,
-                        );
+                        ctxs.reinit(init_type, sh.slice_qp_y);
                     }
                     slice_state.qp_y_prev = sh.slice_qp_y;
                     slice_state.qp_y = sh.slice_qp_y;
+                    slice_state.is_cu_qp_delta_coded = false;
+                    slice_state.cu_qp_delta_val = 0;
+                    slice_state.qg_qp_y_pred = sh.slice_qp_y;
                 }
             }
         }
@@ -516,12 +593,92 @@ impl Decoder {
             return Err(DecodeError::Truncated("missing end_of_slice_segment_flag"));
         }
         pending.saved_ctxs = Some(ctxs);
+        pending.last_qp_y = slice_state.qp_y;
+        pending.last_qp_y_prev = slice_state.qp_y_prev;
+        pending.last_is_cu_qp_delta_coded = slice_state.is_cu_qp_delta_coded;
+        pending.last_cu_qp_delta_val = slice_state.cu_qp_delta_val;
+        pending.qg_qp_y_pred = slice_state.qg_qp_y_pred;
         pending.next_ctb_ts = ctb_ts;
         if ctb_ts >= total_ctbs {
             pending.complete = true;
         }
         Ok(())
     }
+}
+
+fn wpp_top_right_available(
+    pic: &Picture,
+    raster_idx: usize,
+    pic_w_ctbs: usize,
+    ctb_size: usize,
+    curr_slice_id: u32,
+    tile_id: u32,
+) -> bool {
+    pic_w_ctbs >= 2
+        && raster_idx >= pic_w_ctbs
+        && pic
+            .grid4_idx(ctb_size, (raster_idx / pic_w_ctbs - 1) * ctb_size)
+            .is_some_and(|idx| {
+                let dbf = pic.deblock[idx];
+                dbf.has(DBF_DECODED) && dbf.slice_addr == curr_slice_id && dbf.tile_id == tile_id
+            })
+}
+
+/// Translates raw NAL `entry_point_offset` lengths (measured with
+/// emulation-prevention bytes intact) into cumulative RBSP byte offsets
+/// relative to `data_byte_offset`.
+fn translate_entry_point_offsets(
+    raw_payload: &[u8],
+    data_byte_offset: usize,
+    raw_offsets: &[usize],
+) -> DecodeResult<Vec<usize>> {
+    let mut raw_idx = 0_usize;
+    let mut rbsp_idx = 0_usize;
+    let mut zeros = 0_u8;
+    while rbsp_idx < data_byte_offset {
+        let &byte = raw_payload
+            .get(raw_idx)
+            .ok_or(DecodeError::Truncated("slice header past NAL"))?;
+        raw_idx += 1;
+        if zeros >= 2 && byte == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        rbsp_idx += 1;
+        zeros = if byte == 0 {
+            zeros.saturating_add(1)
+        } else {
+            0
+        };
+    }
+    let mut rbsp_offsets = Vec::new();
+    rbsp_offsets
+        .try_reserve_exact(raw_offsets.len())
+        .map_err(|_| DecodeError::Allocation("RBSP entry point offsets"))?;
+    for &ep_len in raw_offsets {
+        let end_raw = raw_idx
+            .checked_add(ep_len)
+            .ok_or(DecodeError::Overflow("substream offset"))?;
+        if end_raw > raw_payload.len() {
+            return Err(DecodeError::Truncated("substream past NAL"));
+        }
+        while raw_idx < end_raw {
+            let byte = raw_payload[raw_idx];
+            raw_idx += 1;
+            if zeros >= 2 && byte == 0x03 {
+                zeros = 0;
+                continue;
+            }
+            rbsp_idx += 1;
+            zeros = if byte == 0 {
+                zeros.saturating_add(1)
+            } else {
+                0
+            };
+        }
+        rbsp_offsets.push(rbsp_idx - data_byte_offset);
+    }
+    Ok(rbsp_offsets)
 }
 
 struct SliceDecodeState {
@@ -531,9 +688,27 @@ struct SliceDecodeState {
     qp_y_prev: i32,
     is_cu_qp_delta_coded: bool,
     cu_qp_delta_val: i32,
+    qg_qp_y_pred: i32,
     cb_qp_offset: i32,
     cr_qp_offset: i32,
     ctb_size: usize,
+}
+
+impl SliceDecodeState {
+    const fn fresh(slice_id: u32, tile_id: u32, sh: &SliceHeader, ctb_size: usize) -> Self {
+        Self {
+            slice_id,
+            tile_id,
+            qp_y: sh.slice_qp_y,
+            qp_y_prev: sh.slice_qp_y,
+            is_cu_qp_delta_coded: false,
+            cu_qp_delta_val: 0,
+            qg_qp_y_pred: sh.slice_qp_y,
+            cb_qp_offset: sh.slice_cb_qp_offset,
+            cr_qp_offset: sh.slice_cr_qp_offset,
+            ctb_size,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -582,11 +757,11 @@ fn decode_coding_quadtree(
         log2_cb_size > sps.log2_min_cb_size
     };
 
-    if pps.cu_qp_delta_enabled
-        && log2_cb_size >= sps.log2_ctb_size.saturating_sub(pps.diff_cu_qp_delta_depth)
-    {
+    let qg_log2 = sps.log2_ctb_size.saturating_sub(pps.diff_cu_qp_delta_depth);
+    if pps.cu_qp_delta_enabled && (log2_cb_size == qg_log2 || (log2_cb_size > qg_log2 && !split)) {
         st.is_cu_qp_delta_coded = false;
         st.cu_qp_delta_val = 0;
+        st.qg_qp_y_pred = predict_qpy(pic, x0, y0, st.ctb_size, st.qp_y_prev);
     }
 
     if split {
@@ -714,15 +889,13 @@ fn decode_intra_cu(
     let chroma_mode = derive_chroma_intra_mode(chroma_syntax, luma_modes[0]);
 
     let max_trafo_depth = sps.max_transform_hierarchy_depth_intra + u8::from(is_nxn);
-    // Reset per-CU QP prediction baseline at quantization group boundaries.
+    // Reset per-CU QP at quantization group boundaries using the group's fixed
+    // predictor captured in decode_coding_quadtree.
     let qg_log2 = sps.log2_ctb_size.saturating_sub(pps.diff_cu_qp_delta_depth);
     let at_qg_boundary =
         x0.is_multiple_of(1_usize << qg_log2) && y0.is_multiple_of(1_usize << qg_log2);
     if pps.cu_qp_delta_enabled && at_qg_boundary {
-        st.is_cu_qp_delta_coded = false;
-        st.cu_qp_delta_val = 0;
-        let qpy_pred = predict_qpy(pic, x0, y0, st.ctb_size, st.qp_y_prev);
-        st.qp_y = derive_qpy(qpy_pred, 0, sps.qp_bd_offset_y);
+        st.qp_y = derive_qpy(st.qg_qp_y_pred, 0, sps.qp_bd_offset_y);
     }
 
     let mut tu_ctx = TuDecodeCtx {
@@ -734,8 +907,6 @@ fn decode_intra_cu(
         cu_x0: x0,
         cu_y0: y0,
         cb_size,
-        qg_x0: x0 & !((1_usize << qg_log2) - 1),
-        qg_y0: y0 & !((1_usize << qg_log2) - 1),
     };
     decode_transform_tree(
         cabac,
@@ -901,8 +1072,6 @@ struct TuDecodeCtx {
     cu_x0: usize,
     cu_y0: usize,
     cb_size: usize,
-    qg_x0: usize,
-    qg_y0: usize,
 }
 
 #[allow(
@@ -1005,8 +1174,7 @@ fn decode_transform_tree(
         };
         st.is_cu_qp_delta_coded = true;
         st.cu_qp_delta_val = val;
-        let qpy_pred = predict_qpy(pic, tu.qg_x0, tu.qg_y0, st.ctb_size, st.qp_y_prev);
-        st.qp_y = derive_qpy(qpy_pred, val, sps.qp_bd_offset_y);
+        st.qp_y = derive_qpy(st.qg_qp_y_pred, val, sps.qp_bd_offset_y);
     }
 
     // Resolve intra mode for this TU: PART_NxN splits 4 quadrants; PART_2Nx2N shares mode 0.
@@ -1246,4 +1414,49 @@ fn predict_qpy(pic: &Picture, x_qg: usize, y_qg: usize, ctb_size: usize, qp_y_pr
         qp_y_prev
     };
     (qp_a + qp_b + 1) >> 1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Decoder, translate_entry_point_offsets};
+    use crate::dec::DecodeError;
+    use crate::nal::annex_b_nalus;
+
+    #[test]
+    fn entry_point_offsets_skip_emulation_prevention_bytes() {
+        // Header: 00 00 03 01 (RBSP len 3: 00 00 01), then
+        // substream 0 (raw len 5): 00 00 03 02 aa (RBSP len 4: 00 00 02 aa), then
+        // substream 1 (raw len 4): 00 00 03 00 (RBSP len 3: 00 00 00).
+        let raw = [
+            0x00, 0x00, 0x03, 0x01, 0x00, 0x00, 0x03, 0x02, 0xaa, 0x00, 0x00, 0x03, 0x00,
+        ];
+        let mapped = translate_entry_point_offsets(&raw, 3, &[5, 4]);
+        assert_eq!(mapped, Ok(vec![4, 7]));
+    }
+
+    #[test]
+    fn flush_latches_truncation_for_unfinished_multislice_picture() {
+        let wpp = include_bytes!("../../tests/fixtures/fc_h265_i8_128x128_slices_wpp.h265");
+        let nalus = annex_b_nalus(wpp);
+        let mut partial = Vec::new();
+        // Keep VPS/SPS/PPS and only the first VCL slice segment.
+        let mut vcl_seen = 0_usize;
+        for nalu in nalus {
+            let nal_type = (nalu[0] >> 1) & 0x3F;
+            if nal_type < 32 {
+                if vcl_seen > 0 {
+                    break;
+                }
+                vcl_seen += 1;
+            }
+            partial.extend_from_slice(&[0, 0, 0, 1]);
+            partial.extend_from_slice(nalu);
+        }
+        let mut dec = Decoder::new();
+        assert!(dec.push_annexb(&partial, Some(0)).is_ok());
+        assert!(dec.has_unfinished_picture());
+        dec.flush();
+        assert!(!dec.has_unfinished_picture());
+        assert!(matches!(dec.next_frame(), Err(DecodeError::Truncated(_))));
+    }
 }

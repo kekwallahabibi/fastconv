@@ -103,19 +103,15 @@ pub fn decode_residual_coding(
     let mut coded_sb = [false; 64]; // max 8×8 sub-blocks for 32×32 TU
     let mut last_gt1_ctx = 1_u8;
     let mut prev_sub_block_seen = false;
-    let max_rice_idx = if rc.log2_n == 2 || rc.c_idx == 0 {
-        usize::from(rc.c_idx != 0)
-    } else if rc.c_idx == 1 {
-        2
-    } else {
-        3
-    };
+    // §9.3.4.2.10 eq. (9-38): sbType selects normal vs bypass and luma vs chroma.
+    let rice_idx =
+        usize::from(transform_skip || rc.transquant_bypass) * 2 + usize::from(rc.c_idx != 0);
     let use_persistent_rice = sps.rext.persistent_rice_adaptation;
     let mut init_rice_updated = false;
 
     for i in (0..=last_sb_idx).rev() {
         let mut rice_param = if use_persistent_rice {
-            (ctxs.stat_coeff[max_rice_idx] / 4).min(15)
+            (ctxs.stat_coeff[rice_idx] / 4).min(15)
         } else {
             0_u8
         };
@@ -252,19 +248,23 @@ pub fn decode_residual_coding(
                     .checked_add(rem)
                     .ok_or(DecodeError::Overflow("coefficient level overflow"))?;
                 if !init_rice_updated && use_persistent_rice {
-                    let cur = ctxs.stat_coeff[max_rice_idx];
+                    let cur = ctxs.stat_coeff[rice_idx];
                     let init_rice = u32::from(cur / 4).min(15);
-                    let level_i64 = i64::from(abs_level);
-                    if level_i64 >= 3_i64 << init_rice {
-                        ctxs.stat_coeff[max_rice_idx] = cur.saturating_add(1).min(60);
-                    } else if level_i64 * 2 < 1_i64 << init_rice && cur > 0 {
-                        ctxs.stat_coeff[max_rice_idx] = cur - 1;
+                    let rem_i64 = i64::from(rem);
+                    if rem_i64 >= 3_i64 << init_rice {
+                        ctxs.stat_coeff[rice_idx] = cur.saturating_add(1).min(60);
+                    } else if rem_i64 * 2 < 1_i64 << init_rice && cur > 0 {
+                        ctxs.stat_coeff[rice_idx] = cur - 1;
                     }
                     init_rice_updated = true;
                 }
                 let r_shift = u32::from(rice_param).min(15);
                 if i64::from(abs_level) > 3_i64 << r_shift {
-                    rice_param = (rice_param + 1).min(4);
+                    rice_param = if use_persistent_rice {
+                        (rice_param + 1).min(15)
+                    } else {
+                        (rice_param + 1).min(4)
+                    };
                 }
                 abs_level
             } else {
@@ -359,11 +359,11 @@ fn decode_abs_level_remaining(cabac: &mut CabacDecoder<'_>, rice_param: u8) -> D
             .checked_add(r)
             .ok_or(DecodeError::Overflow("coeff remaining suffix bits"))?;
         let suffix = cabac.decode_bypass_bins(suffix_bits)?;
-        let base = ((1_u32 << k) + 2)
+        let base = ((1_u64 << k) + 2)
             .checked_shl(r)
             .ok_or(DecodeError::Overflow("coeff remaining shift overflow"))?;
         let total = base
-            .checked_add(suffix)
+            .checked_add(u64::from(suffix))
             .ok_or(DecodeError::Overflow("coeff remaining add overflow"))?;
         i32::try_from(total).map_err(|_| DecodeError::Overflow("coeff remaining overflow"))
     }
@@ -498,5 +498,35 @@ mod tests {
         assert_eq!(derive_scan_idx(3, 1, true, 10), 0); // 8x8 chroma -> diag
         assert_eq!(derive_scan_idx(4, 0, true, 26), 0); // 16x16 luma -> diag
         assert_eq!(derive_scan_idx(2, 0, false, 10), 0); // inter -> diag
+    }
+
+    #[test]
+    fn abs_level_remaining_rejects_large_rice_base_without_wrapping() -> crate::dec::DecodeResult<()>
+    {
+        // Backward-encode 27 bypass `1` bins (prefix=3, k=24), 1 `0` bin, and 32 `0`
+        // suffix bins starting at range=510.
+        let mut bins = vec![1_u8; 27];
+        bins.push(0);
+        bins.extend(std::iter::repeat_n(0_u8, 32));
+        let mut target_off = 0_u32;
+        let mut raw_bits = vec![0_u8; bins.len()];
+        for (i, &bin) in bins.iter().enumerate().rev() {
+            let total = target_off + if bin != 0 { 510 } else { 0 };
+            raw_bits[i] = u8::try_from(total & 1).unwrap_or(0);
+            target_off = total >> 1;
+        }
+        let mut all_bits = Vec::with_capacity(9 + raw_bits.len());
+        for shift in (0..9).rev() {
+            all_bits.push(u8::try_from((target_off >> shift) & 1).unwrap_or(0));
+        }
+        all_bits.extend_from_slice(&raw_bits);
+        let mut data = vec![0_u8; all_bits.len().div_ceil(8)];
+        for (i, &bit) in all_bits.iter().enumerate() {
+            data[i / 8] |= bit << (7 - (i % 8));
+        }
+        let mut cabac = crate::dec::cabac::CabacDecoder::new(&data)?;
+        let err = super::decode_abs_level_remaining(&mut cabac, 8);
+        assert!(matches!(err, Err(crate::dec::DecodeError::Overflow(_))));
+        Ok(())
     }
 }

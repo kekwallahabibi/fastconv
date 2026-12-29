@@ -267,7 +267,7 @@ fn filter_refs(
     left: &mut [i32; MAX_REF_LEN],
 ) {
     let n = ctx.n_tbs;
-    if ctx.c_idx != 0 || n == 4 || mode == MODE_DC {
+    if ctx.c_idx != 0 || n == 4 || mode == MODE_DC || ctx.intra_smoothing_disabled {
         return;
     }
     let min_dist = (i32::from(mode) - 26)
@@ -283,7 +283,7 @@ fn filter_refs(
     }
 
     let total = 2 * n;
-    let bi_int_ok = n == 32 && ctx.strong_intra_smoothing && !ctx.intra_smoothing_disabled;
+    let bi_int_ok = n == 32 && ctx.strong_intra_smoothing;
     if bi_int_ok {
         let thresh = 1_i32 << (ctx.bit_depth - 5);
         let top_lin = (top[0] + top[64] - 2 * top[32]).abs() < thresh;
@@ -472,5 +472,31 @@ mod tests {
         assert_eq!(derive_chroma_intra_mode(2, 10), 34);
         assert_eq!(derive_chroma_intra_mode(3, 1), 34);
         Ok(())
+    }
+
+    #[test]
+    fn intra_smoothing_disabled_skips_three_tap_filter() {
+        let mut top = [100_i32; super::MAX_REF_LEN];
+        let mut left = [100_i32; super::MAX_REF_LEN];
+        top[0] = 0;
+        left[0] = 0;
+        top[2] = 200;
+        let expected_top = top;
+        let expected_left = left;
+        let ctx = super::IntraRefCtx {
+            x0: 8,
+            y0: 8,
+            n_tbs: 8,
+            c_idx: 0,
+            bit_depth: 8,
+            slice_id: 0,
+            tile_id: 0,
+            constrained_intra_pred: false,
+            strong_intra_smoothing: true,
+            intra_smoothing_disabled: true,
+        };
+        super::filter_refs(ctx, MODE_PLANAR, &mut top, &mut left);
+        assert_eq!(top, expected_top);
+        assert_eq!(left, expected_left);
     }
 }

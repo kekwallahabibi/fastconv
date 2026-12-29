@@ -113,12 +113,16 @@ pub fn reconstruct_tb(
 
     let mut residual = [0_i32; 1024];
     if ctx.transform_skip {
-        let bd_shift = 20_u32.saturating_sub(u32::from(ctx.bit_depth));
-        let offset = 1_i64 << (bd_shift - 1);
-        for i in 0..count {
-            let scaled = i64::from(dequant[i]) << 7;
-            let r = (scaled + offset) >> bd_shift;
-            residual[i] = i32::try_from(r).unwrap_or(0);
+        // §8.6.4.1 / RExt: shift is 15 - bit_depth - log2_n (0 for 10-bit 32×32).
+        let bd_shift = 15_u32.saturating_sub(u32::from(ctx.bit_depth) + u32::from(ctx.log2_n));
+        if bd_shift == 0 {
+            residual[..count].copy_from_slice(&dequant[..count]);
+        } else {
+            let offset = 1_i64 << (bd_shift - 1);
+            for i in 0..count {
+                let r = (i64::from(dequant[i]) + offset) >> bd_shift;
+                residual[i] = i32::try_from(r).unwrap_or(0);
+            }
         }
     } else {
         inverse_transform(ctx, &dequant[..count], &mut residual[..count]);
@@ -144,7 +148,7 @@ fn dequantize_block(
     let qp = ctx.qp_prime.max(0);
     let qp_div6 = u32::try_from(qp / 6).unwrap_or(0);
     let level_scale = i64::from(LEVEL_SCALE[usize::try_from(qp % 6).unwrap_or(0)]);
-    let flat = !sps.scaling_list_enabled;
+    let flat = !sps.scaling_list_enabled || (ctx.transform_skip && ctx.log2_n > 2);
 
     for y in 0..n {
         let row = y * n;
@@ -319,5 +323,67 @@ mod tests {
             &mut dst,
         );
         assert!(dst.iter().all(|&v| v <= 255));
+    }
+
+    #[test]
+    fn transform_skip_scales_by_block_size_and_forces_flat_above_4x4() {
+        let sps = Sps {
+            scaling_list_enabled: true,
+            ..Sps::default()
+        };
+        let pps = Pps::default();
+        let mut lists = ScalingLists::default();
+        lists.list_8x8[0] = [64; 64]; // non-flat matrix must be ignored for 8x8 tskip
+
+        let mut coeffs = [0_i32; 64];
+        coeffs[0] = 64;
+        let pred = [100_u16; 64];
+        let mut dst = [0_u16; 64];
+        reconstruct_tb(
+            &sps,
+            &pps,
+            &lists,
+            TransformCtx {
+                log2_n: 3,
+                c_idx: 0,
+                is_intra: true,
+                bit_depth: 8,
+                qp_prime: 0,
+                transquant_bypass: false,
+                transform_skip: true,
+            },
+            &coeffs,
+            &pred,
+            &mut dst,
+        );
+        // 8-bit 8x8 QP 0 flat(16): dq = (64*16*40 + 32) >> 6 = 640; shift = 15-8-3 = 4 -> 40.
+        assert_eq!(dst[0], 140);
+        assert_eq!(dst[1], 100);
+
+        // 10-bit 32x32 tskip has shift = 15 - 10 - 5 = 0 (must not underflow).
+        let mut coeffs32 = [0_i32; 1024];
+        coeffs32[0] = 1;
+        let pred32 = [512_u16; 1024];
+        let mut dst32 = [0_u16; 1024];
+        reconstruct_tb(
+            &sps,
+            &pps,
+            &lists,
+            TransformCtx {
+                log2_n: 5,
+                c_idx: 0,
+                is_intra: true,
+                bit_depth: 10,
+                qp_prime: 0,
+                transquant_bypass: false,
+                transform_skip: true,
+            },
+            &coeffs32,
+            &pred32,
+            &mut dst32,
+        );
+        // 10-bit 32x32 QP 0 flat(16): bd_shift_dq = 10+5-5 = 10; (1*16*40 + 512) >> 10 = 1.
+        assert_eq!(dst32[0], 513);
+        assert_eq!(dst32[1], 512);
     }
 }
