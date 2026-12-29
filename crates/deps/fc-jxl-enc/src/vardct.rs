@@ -150,6 +150,38 @@ impl WorkingBudget {
         drop(vecs);
         self.release(bytes);
     }
+
+    fn sync_bw(&mut self, bw: &BitWriter, charged: &mut usize, label: &'static str) -> Result<()> {
+        let cap = bw.capacity();
+        if cap > *charged {
+            self.charge(cap - *charged, label)?;
+            *charged = cap;
+        } else if cap < *charged {
+            self.release(*charged - cap);
+            *charged = cap;
+        }
+        Ok(())
+    }
+
+    fn clamp_bw(&self, bw: &mut BitWriter, out_limit: usize, charged: usize) {
+        bw.set_max_bytes(out_limit.min(charged.saturating_add(self.remaining())));
+    }
+
+    fn finalize_bw(
+        &mut self,
+        bw: BitWriter,
+        charged: usize,
+        label: &'static str,
+    ) -> Result<(Vec<u8>, usize)> {
+        let bytes = bw.into_bytes()?;
+        let cap = Self::cap_bytes(&bytes)?;
+        if cap > charged {
+            self.charge(cap - charged, label)?;
+        } else if cap < charged {
+            self.release(charged - cap);
+        }
+        Ok((bytes, cap))
+    }
 }
 
 fn entropy_header_bytes(use_ans: bool, num_clusters: usize) -> Result<(usize, usize)> {
@@ -193,7 +225,8 @@ pub struct VardctOptions {
     pub adaptive_quant: bool,
     /// Enable per-tile chroma-from-luma (`ytox`/`ytob` regression).
     pub use_cfl: bool,
-    /// Enable Gaborish + EPF restoration filter metadata.
+    /// Enable EPF restoration filter metadata (`gab` stays disabled because
+    /// inverse Gaborish pre-filtering is not applied before DCT).
     pub use_epf: bool,
     /// Optional explicit `global_scale` override (`1..=73728`).
     pub force_global_scale: Option<u32>,
@@ -491,6 +524,9 @@ fn write_vardct_global_tree_structure(
     use_ans: bool,
     predictor: Predictor,
     bw: &mut BitWriter,
+    bw_charged: &mut usize,
+    out_limit: usize,
+    budget: &mut WorkingBudget,
 ) -> Result<()> {
     let tokens = [
         Token {
@@ -516,11 +552,28 @@ fn write_vardct_global_tree_structure(
     ];
     let uint_cfg = HybridUintConfig::default();
     let ctx_map = [0u8; 6];
-    if use_ans {
+    budget.sync_bw(bw, bw_charged, "VarDCT global tree buffer")?;
+    let (retained, scratch) = entropy_header_bytes(use_ans, 1)?;
+    let chunks = if use_ans {
+        ans_chunks_scratch_bytes(tokens.len())?
+    } else {
+        0
+    };
+    let peak = retained
+        .checked_add(scratch)
+        .and_then(|n| n.checked_add(chunks))
+        .ok_or(EncodeError::SizeOverflow)?;
+    budget.charge(peak, "VarDCT global tree entropy")?;
+    budget.clamp_bw(bw, out_limit, *bw_charged);
+    let res = if use_ans {
         encode_tokens_ans(&tokens, 6, &ctx_map, &[uint_cfg], bw)
     } else {
         encode_tokens_huffman(&tokens, 6, &ctx_map, &[uint_cfg], bw)
-    }
+    };
+    let sync_res = budget.sync_bw(bw, bw_charged, "VarDCT global tree buffer");
+    budget.release(peak);
+    res?;
+    sync_res
 }
 
 /// Emits Modular tokens for a rectangular slice of a planar `i32` buffer.
@@ -604,6 +657,7 @@ enum PreparedStream {
 }
 
 impl PreparedStream {
+    #[allow(clippy::too_many_arguments)]
     fn write_header_multi(
         use_ans: bool,
         token_slices: &[&[Token]],
@@ -611,14 +665,18 @@ impl PreparedStream {
         ctx_map: &[u8],
         uint_configs: &[HybridUintConfig],
         bw: &mut BitWriter,
+        bw_charged: &mut usize,
+        out_limit: usize,
         budget: &mut WorkingBudget,
     ) -> Result<(Self, usize)> {
+        budget.sync_bw(bw, bw_charged, "VarDCT section buffer")?;
         let (retained, scratch) = entropy_header_bytes(use_ans, uint_configs.len())?;
         budget.charge(retained, "entropy tables")?;
         if let Err(err) = budget.charge(scratch, "entropy header scratch") {
             budget.release(retained);
             return Err(err);
         }
+        budget.clamp_bw(bw, out_limit, *bw_charged);
         let res = if use_ans {
             PreparedAns::write_header_multi(token_slices, num_contexts, ctx_map, uint_configs, bw)
                 .map(Self::Ans)
@@ -632,9 +690,16 @@ impl PreparedStream {
             )
             .map(Self::Huffman)
         };
+        let sync_res = budget.sync_bw(bw, bw_charged, "VarDCT section buffer");
         budget.release(scratch);
         match res {
-            Ok(stream) => Ok((stream, retained)),
+            Ok(stream) => {
+                if let Err(err) = sync_res {
+                    budget.release(retained);
+                    return Err(err);
+                }
+                Ok((stream, retained))
+            }
             Err(err) => {
                 budget.release(retained);
                 Err(err)
@@ -646,16 +711,28 @@ impl PreparedStream {
         &self,
         tokens: &[Token],
         bw: &mut BitWriter,
+        bw_charged: &mut usize,
+        out_limit: usize,
         budget: &mut WorkingBudget,
     ) -> Result<()> {
+        budget.sync_bw(bw, bw_charged, "VarDCT section buffer")?;
         match self {
-            Self::Huffman(h) => h.write_tokens(tokens, bw),
+            Self::Huffman(h) => {
+                budget.clamp_bw(bw, out_limit, *bw_charged);
+                let res = h.write_tokens(tokens, bw);
+                let sync_res = budget.sync_bw(bw, bw_charged, "VarDCT section buffer");
+                res?;
+                sync_res
+            }
             Self::Ans(a) => {
                 let scratch = ans_chunks_scratch_bytes(tokens.len())?;
                 budget.charge(scratch, "ANS token chunks")?;
+                budget.clamp_bw(bw, out_limit, *bw_charged);
                 let res = a.write_tokens(tokens, bw);
+                let sync_res = budget.sync_bw(bw, bw_charged, "VarDCT section buffer");
                 budget.release(scratch);
-                res
+                res?;
+                sync_res
             }
         }
     }
@@ -1230,8 +1307,10 @@ pub fn encode_vardct_with_options(
         } else {
             2
         };
+        // Signal gab=false because inverse Gaborish pre-filtering is not applied
+        // before DCT; otherwise the decoder blurs uncompensated high-frequency detail.
         RestorationFilter {
-            gab: true,
+            gab: false,
             epf_iters,
             epf_sigma_for_modular: 1.0,
         }
@@ -1260,16 +1339,26 @@ pub fn encode_vardct_with_options(
     };
 
     let mut out = BitWriter::new(config.max_output_bytes.min(budget.remaining()));
+    let mut out_charged = 0usize;
     write_file_header(size, &meta, &mut out)?;
     fh.write(&meta, &mut out)?;
+    budget.sync_bw(&out, &mut out_charged, "output bitstream")?;
 
     if single {
         let mut sec = BitWriter::new(config.max_output_bytes.min(budget.remaining()));
+        let mut sec_charged = 0usize;
         // LfGlobal
         sec.write_bool(true); // lf_quant_factors default
         write_lf_global_vardct(global_scale, quant_lf, &mut sec)?;
         sec.write_bool(true); // has_global_tree
-        write_vardct_global_tree_structure(options.use_ans, mod_pred, &mut sec)?;
+        write_vardct_global_tree_structure(
+            options.use_ans,
+            mod_pred,
+            &mut sec,
+            &mut sec_charged,
+            config.max_output_bytes,
+            &mut budget,
+        )?;
         let (mod_stream, mod_table_bytes) = PreparedStream::write_header_multi(
             options.use_ans,
             &mod_token_slices,
@@ -1277,21 +1366,41 @@ pub fn encode_vardct_with_options(
             &[0],
             &mod_uint_cfg,
             &mut sec,
+            &mut sec_charged,
+            config.max_output_bytes,
             &mut budget,
         )?;
         if has_alpha {
             local_mod_hdr.write(&mut sec)?;
-            mod_stream.write_tokens(&alpha_global_tokens, &mut sec, &mut budget)?;
+            mod_stream.write_tokens(
+                &alpha_global_tokens,
+                &mut sec,
+                &mut sec_charged,
+                config.max_output_bytes,
+                &mut budget,
+            )?;
         }
         // Lf(0): DC + HfMeta
         sec.write_bits(u64::from(extra_precision), 2);
         local_mod_hdr.write(&mut sec)?;
-        mod_stream.write_tokens(&lf_dc_tokens[0], &mut sec, &mut budget)?;
+        mod_stream.write_tokens(
+            &lf_dc_tokens[0],
+            &mut sec,
+            &mut sec_charged,
+            config.max_output_bytes,
+            &mut budget,
+        )?;
         let ((_, _), (rw, rh)) = geom.lf_rect(0);
         let cbits = count_bits_for(rw * rh);
         sec.write_bits((lf_meta_counts[0] - 1) as u64, cbits);
         local_mod_hdr.write(&mut sec)?;
-        mod_stream.write_tokens(&lf_meta_tokens[0], &mut sec, &mut budget)?;
+        mod_stream.write_tokens(
+            &lf_meta_tokens[0],
+            &mut sec,
+            &mut sec_charged,
+            config.max_output_bytes,
+            &mut budget,
+        )?;
         budget.release_vec(mod_token_slices);
         budget.release_vec(alpha_global_tokens);
         budget.release_vec_of_vecs(lf_dc_tokens);
@@ -1310,38 +1419,48 @@ pub fn encode_vardct_with_options(
             &ac_ctx_map,
             &ac_uint_cfgs,
             &mut sec,
+            &mut sec_charged,
+            config.max_output_bytes,
             &mut budget,
         )?;
         // Hf(0)
-        ac_stream.write_tokens(&hf_ac_groups[0], &mut sec, &mut budget)?;
+        ac_stream.write_tokens(
+            &hf_ac_groups[0],
+            &mut sec,
+            &mut sec_charged,
+            config.max_output_bytes,
+            &mut budget,
+        )?;
         budget.release_vec(ac_token_slices);
         budget.release_vec_of_vecs(hf_ac_groups);
         budget.release_vec(ac_ctx_map);
         budget.release_vec(ac_uint_cfgs);
         drop(ac_stream);
         budget.release(ac_table_bytes);
-        let sec_bytes = sec.into_bytes()?;
-        let sec_cap = WorkingBudget::cap_bytes(&sec_bytes)?;
-        budget.charge(sec_cap, "VarDCT section buffer")?;
-        let out_est = sec_bytes
-            .len()
-            .checked_add(512)
-            .ok_or(EncodeError::SizeOverflow)?;
-        budget.charge(out_est, "output bitstream")?;
+        let (sec_bytes, _) = budget.finalize_bw(sec, sec_charged, "VarDCT section buffer")?;
+        budget.clamp_bw(&mut out, config.max_output_bytes, out_charged);
         write_toc(&mut out, &[sec_bytes.len()])?;
         out.append_aligned_bytes(&sec_bytes);
         budget.release_vec(sec_bytes);
-        let encoded = out.into_bytes()?;
-        budget.release(out_est);
+        let (encoded, encoded_cap) = budget.finalize_bw(out, out_charged, "output bitstream")?;
+        budget.release(encoded_cap);
         return Ok(encoded);
     }
 
     // Multi-group VarDCT: sections = [LfGlobal, Lf(0..), HfGlobal, Hf(0..)].
     let mut lf_global_bw = BitWriter::new(config.max_output_bytes.min(budget.remaining()));
+    let mut lf_global_charged = 0usize;
     lf_global_bw.write_bool(true); // lf_quant_factors default
     write_lf_global_vardct(global_scale, quant_lf, &mut lf_global_bw)?;
     lf_global_bw.write_bool(true); // has_global_tree
-    write_vardct_global_tree_structure(options.use_ans, mod_pred, &mut lf_global_bw)?;
+    write_vardct_global_tree_structure(
+        options.use_ans,
+        mod_pred,
+        &mut lf_global_bw,
+        &mut lf_global_charged,
+        config.max_output_bytes,
+        &mut budget,
+    )?;
     let (mod_stream, mod_table_bytes) = PreparedStream::write_header_multi(
         options.use_ans,
         &mod_token_slices,
@@ -1349,18 +1468,17 @@ pub fn encode_vardct_with_options(
         &[0],
         &mod_uint_cfg,
         &mut lf_global_bw,
+        &mut lf_global_charged,
+        config.max_output_bytes,
         &mut budget,
     )?;
     budget.release_vec(mod_token_slices);
     if has_alpha {
         local_mod_hdr.write(&mut lf_global_bw)?;
     }
-    let lf_global_bytes = lf_global_bw.into_bytes()?;
+    let (lf_global_bytes, _) =
+        budget.finalize_bw(lf_global_bw, lf_global_charged, "LfGlobal section")?;
     let mut used = lf_global_bytes.len();
-    budget.charge(
-        WorkingBudget::cap_bytes(&lf_global_bytes)?,
-        "LfGlobal section",
-    )?;
 
     let mut sections = Vec::new();
     budget.reserve_exact(
@@ -1371,35 +1489,42 @@ pub fn encode_vardct_with_options(
     sections.push(lf_global_bytes);
 
     for g in 0..num_lf_groups {
-        let sec_cap = config
-            .max_output_bytes
-            .saturating_sub(used)
-            .min(budget.remaining());
-        let mut bw = BitWriter::new(sec_cap);
+        let out_limit = config.max_output_bytes.saturating_sub(used);
+        let mut bw = BitWriter::new(out_limit.min(budget.remaining()));
+        let mut bw_charged = 0usize;
         bw.write_bits(u64::from(extra_precision), 2);
         local_mod_hdr.write(&mut bw)?;
-        mod_stream.write_tokens(&lf_dc_tokens[g], &mut bw, &mut budget)?;
+        mod_stream.write_tokens(
+            &lf_dc_tokens[g],
+            &mut bw,
+            &mut bw_charged,
+            out_limit,
+            &mut budget,
+        )?;
         let ((_, _), (rw, rh)) = geom.lf_rect(g);
         let cbits = count_bits_for(rw * rh);
         bw.write_bits((lf_meta_counts[g] - 1) as u64, cbits);
         local_mod_hdr.write(&mut bw)?;
-        mod_stream.write_tokens(&lf_meta_tokens[g], &mut bw, &mut budget)?;
-        let bytes = bw.into_bytes()?;
+        mod_stream.write_tokens(
+            &lf_meta_tokens[g],
+            &mut bw,
+            &mut bw_charged,
+            out_limit,
+            &mut budget,
+        )?;
+        let (bytes, _) = budget.finalize_bw(bw, bw_charged, "LF section")?;
         used = used
             .checked_add(bytes.len())
             .ok_or(EncodeError::SizeOverflow)?;
-        budget.charge(WorkingBudget::cap_bytes(&bytes)?, "LF section")?;
         sections.push(bytes);
     }
     budget.release_vec_of_vecs(lf_dc_tokens);
     budget.release_vec_of_vecs(lf_meta_tokens);
     budget.release_vec(lf_meta_counts);
 
-    let hf_global_cap = config
-        .max_output_bytes
-        .saturating_sub(used)
-        .min(budget.remaining());
-    let mut hf_global_bw = BitWriter::new(hf_global_cap);
+    let hf_global_limit = config.max_output_bytes.saturating_sub(used);
+    let mut hf_global_bw = BitWriter::new(hf_global_limit.min(budget.remaining()));
+    let mut hf_global_charged = 0usize;
     hf_global_bw.write_bool(true); // dequant all_default
     let histo_bits = crate::entropy::ceil_log2(num_groups);
     hf_global_bw.write_bits(0, histo_bits); // num_histograms = 1
@@ -1411,38 +1536,46 @@ pub fn encode_vardct_with_options(
         &ac_ctx_map,
         &ac_uint_cfgs,
         &mut hf_global_bw,
+        &mut hf_global_charged,
+        hf_global_limit,
         &mut budget,
     )?;
     budget.release_vec(ac_token_slices);
     budget.release_vec(ac_ctx_map);
     budget.release_vec(ac_uint_cfgs);
-    let hf_global_bytes = hf_global_bw.into_bytes()?;
+    let (hf_global_bytes, _) =
+        budget.finalize_bw(hf_global_bw, hf_global_charged, "HfGlobal section")?;
     used = used
         .checked_add(hf_global_bytes.len())
         .ok_or(EncodeError::SizeOverflow)?;
-    budget.charge(
-        WorkingBudget::cap_bytes(&hf_global_bytes)?,
-        "HfGlobal section",
-    )?;
     sections.push(hf_global_bytes);
 
     for g in 0..num_groups {
-        let sec_cap = config
-            .max_output_bytes
-            .saturating_sub(used)
-            .min(budget.remaining());
-        let mut bw = BitWriter::new(sec_cap);
+        let out_limit = config.max_output_bytes.saturating_sub(used);
+        let mut bw = BitWriter::new(out_limit.min(budget.remaining()));
+        let mut bw_charged = 0usize;
         // num_histograms == 1 -> 0 bits histogram_index
-        ac_stream.write_tokens(&hf_ac_groups[g], &mut bw, &mut budget)?;
+        ac_stream.write_tokens(
+            &hf_ac_groups[g],
+            &mut bw,
+            &mut bw_charged,
+            out_limit,
+            &mut budget,
+        )?;
         if has_alpha {
             local_mod_hdr.write(&mut bw)?;
-            mod_stream.write_tokens(&alpha_hf_tokens[g], &mut bw, &mut budget)?;
+            mod_stream.write_tokens(
+                &alpha_hf_tokens[g],
+                &mut bw,
+                &mut bw_charged,
+                out_limit,
+                &mut budget,
+            )?;
         }
-        let bytes = bw.into_bytes()?;
+        let (bytes, _) = budget.finalize_bw(bw, bw_charged, "HF section")?;
         used = used
             .checked_add(bytes.len())
             .ok_or(EncodeError::SizeOverflow)?;
-        budget.charge(WorkingBudget::cap_bytes(&bytes)?, "HF section")?;
         sections.push(bytes);
     }
     budget.release_vec(alpha_global_tokens);
@@ -1456,18 +1589,17 @@ pub fn encode_vardct_with_options(
     let mut sizes = Vec::new();
     budget.reserve_exact(&mut sizes, sections.len(), "VarDCT TOC sizes")?;
     sizes.extend(sections.iter().map(Vec::len));
-    let out_est = used
-        .checked_add(512)
-        .and_then(|n| n.checked_add(sizes.len().checked_mul(4)?))
-        .ok_or(EncodeError::SizeOverflow)?;
-    budget.charge(out_est, "output bitstream")?;
+    budget.clamp_bw(&mut out, config.max_output_bytes, out_charged);
     write_toc(&mut out, &sizes)?;
+    budget.sync_bw(&out, &mut out_charged, "output bitstream")?;
     for sec in sections {
+        budget.clamp_bw(&mut out, config.max_output_bytes, out_charged);
         out.append_aligned_bytes(&sec);
+        budget.sync_bw(&out, &mut out_charged, "output bitstream")?;
         budget.release_vec(sec);
     }
     budget.release_vec(sizes);
-    let encoded = out.into_bytes()?;
-    budget.release(out_est);
+    let (encoded, encoded_cap) = budget.finalize_bw(out, out_charged, "output bitstream")?;
+    budget.release(encoded_cap);
     Ok(encoded)
 }

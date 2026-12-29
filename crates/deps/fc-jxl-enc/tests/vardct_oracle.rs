@@ -893,6 +893,24 @@ fn vardct_validates_budgets_and_bad_inputs() -> Result<(), Box<dyn Error>> {
         ),
         "cap leaving no room beyond XYB + DCT must fail",
     )?;
+    // 4096-byte cap passes preflight (1537 B) and exercises the live WorkingBudget
+    // accountant when charging the single-cluster ANS table (9216 B).
+    let live_budget_cap = EncodeConfig {
+        max_working_bytes: 4096,
+        ..EncodeConfig::default()
+    };
+    ensure(
+        matches!(
+            encode_vardct(&rgb_8, 8, 8, PixelFormat::Rgb8, &live_budget_cap),
+            Err(EncodeError::LimitExceeded(_))
+        ),
+        "4096-byte cap must fail inside live WorkingBudget accounting",
+    )?;
+    // Control: the same 8x8 RGB8 image succeeds under the default working budget.
+    ensure(
+        encode_vardct(&rgb_8, 8, 8, PixelFormat::Rgb8, &EncodeConfig::default()).is_ok(),
+        "default working budget must succeed for 8x8 RGB8",
+    )?;
     Ok(())
 }
 
@@ -913,23 +931,39 @@ fn vardct_high_frequency_noise_exercises_fallible_ac_growth() -> Result<(), Box<
         speed: Speed::Medium,
         ..EncodeConfig::default()
     };
-    // Disable Gaborish/EPF here because PR 3/4 does not apply inverse Gaborish
-    // pre-filtering; white noise would otherwise be blurred to ~16 dB regardless
-    // of AC coding accuracy.
-    let opts = VardctOptions {
-        use_epf: false,
-        ..VardctOptions::for_config(&cfg)
-    };
-    let _ = check_dual_oracle(
+    // Default options signal gab=false (epf_iters=0 at d=0.1), so high-frequency
+    // detail is not blurred; verify parity against use_epf=false as well.
+    let (_default_len, default_psnr) = check_dual_oracle(
         &dir,
-        "noise_16x16_d01",
+        "noise_16x16_d01_default",
         &src,
         w,
         h,
         PixelFormat::Rgb8,
         &cfg,
-        opts,
+        VardctOptions::for_config(&cfg),
         33.0,
+    )?;
+    let no_epf = VardctOptions {
+        use_epf: false,
+        ..VardctOptions::for_config(&cfg)
+    };
+    let (_no_epf_len, no_epf_psnr) = check_dual_oracle(
+        &dir,
+        "noise_16x16_d01_no_epf",
+        &src,
+        w,
+        h,
+        PixelFormat::Rgb8,
+        &cfg,
+        no_epf,
+        33.0,
+    )?;
+    ensure(
+        (default_psnr - no_epf_psnr).abs() < 0.1,
+        format!(
+            "default ({default_psnr:.2} dB) diverged from use_epf=false ({no_epf_psnr:.2} dB) at d=0.1"
+        ),
     )?;
     Ok(())
 }
