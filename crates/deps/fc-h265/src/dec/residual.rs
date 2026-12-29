@@ -115,7 +115,7 @@ pub fn decode_residual_coding(
 
     for i in (0..=last_sb_idx).rev() {
         let mut rice_param = if use_persistent_rice {
-            ctxs.stat_coeff[max_rice_idx] / 4
+            (ctxs.stat_coeff[max_rice_idx] / 4).min(15)
         } else {
             0_u8
         };
@@ -248,22 +248,25 @@ pub fn decode_residual_coding(
             };
             let abs_level = if needs_remaining {
                 let rem = decode_abs_level_remaining(cabac, rice_param)?;
+                let abs_level = base_level
+                    .checked_add(rem)
+                    .ok_or(DecodeError::Overflow("coefficient level overflow"))?;
                 if !init_rice_updated && use_persistent_rice {
                     let cur = ctxs.stat_coeff[max_rice_idx];
-                    let init_rice = cur / 4;
-                    if base_level + rem >= 3 * (1_i32 << init_rice) {
-                        ctxs.stat_coeff[max_rice_idx] = cur.saturating_add(1);
-                    } else if 2 * (base_level + rem) < (1_i32 << init_rice) && cur > 0 {
+                    let init_rice = u32::from(cur / 4).min(15);
+                    let level_i64 = i64::from(abs_level);
+                    if level_i64 >= 3_i64 << init_rice {
+                        ctxs.stat_coeff[max_rice_idx] = cur.saturating_add(1).min(60);
+                    } else if level_i64 * 2 < 1_i64 << init_rice && cur > 0 {
                         ctxs.stat_coeff[max_rice_idx] = cur - 1;
                     }
                     init_rice_updated = true;
                 }
-                if base_level + rem > (3_i32 << rice_param) {
+                let r_shift = u32::from(rice_param).min(15);
+                if i64::from(abs_level) > 3_i64 << r_shift {
                     rice_param = (rice_param + 1).min(4);
                 }
-                base_level
-                    .checked_add(rem)
-                    .ok_or(DecodeError::Overflow("coefficient level overflow"))?
+                abs_level
             } else {
                 base_level
             };
@@ -352,7 +355,10 @@ fn decode_abs_level_remaining(cabac: &mut CabacDecoder<'_>, rice_param: u8) -> D
                 return Err(DecodeError::Invalid("coeff_abs_level_remaining too large"));
             }
         }
-        let suffix = cabac.decode_bypass_bins(k + r)?;
+        let suffix_bits = k
+            .checked_add(r)
+            .ok_or(DecodeError::Overflow("coeff remaining suffix bits"))?;
+        let suffix = cabac.decode_bypass_bins(suffix_bits)?;
         let base = ((1_u32 << k) + 2)
             .checked_shl(r)
             .ok_or(DecodeError::Overflow("coeff remaining shift overflow"))?;

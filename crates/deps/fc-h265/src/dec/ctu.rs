@@ -45,6 +45,11 @@ struct PendingPic {
     cu_depth: Vec<u8>,
     /// Current independent slice address (for intra neighbor availability).
     curr_slice_id: u32,
+    /// Next expected tile-scan CTB address for slice-segment contiguity.
+    next_ctb_ts: usize,
+    /// Candidate `(prev_tid0_low, prev_tid0_high)` committed only once the
+    /// full picture finishes decoding (R-CORE-04).
+    pending_tid0: (u32, i32),
     /// Whether the picture has encountered an `end_of_slice_segment_flag` on its
     /// final CTB.
     complete: bool,
@@ -239,10 +244,9 @@ impl Decoder {
                 no_rasl,
             );
             sh.poc = poc;
-            self.prev_tid0_low = next_low;
-            self.prev_tid0_high = next_high;
 
-            // Charge tile grid + picture + cu_depth against the shared DPB budget.
+            // Charge tile grid + cu_depth + estimated picture footprint against
+            // the shared DPB budget BEFORE allocating the picture (R-MEM-01).
             let depth_len = active_sps
                 .width
                 .div_ceil(4)
@@ -250,6 +254,14 @@ impl Decoder {
                 .ok_or(DecodeError::Overflow("cu_depth grid overflow"))?;
             let depth_bytes = usize::try_from(depth_len)
                 .map_err(|_| DecodeError::Overflow("cu_depth grid overflow"))?;
+            let width = usize::try_from(active_sps.width)
+                .map_err(|_| DecodeError::Overflow("sps width"))?;
+            let height = usize::try_from(active_sps.height)
+                .map_err(|_| DecodeError::Overflow("sps height"))?;
+            let ctb_size = usize::try_from(active_sps.ctb_size)
+                .map_err(|_| DecodeError::Overflow("ctb_size"))?;
+            let est_pic =
+                Picture::estimate_bytes(width, height, active_sps.chroma_format_idc, ctb_size)?;
             let budget = self.dpb.memory_budget_bytes();
             let retained = self.dpb.retained_bytes();
             let remaining = budget
@@ -260,7 +272,7 @@ impl Decoder {
                 .checked_sub(tile_grid.byte_footprint())
                 .and_then(|v| v.checked_sub(depth_bytes))
                 .ok_or(DecodeError::MemoryLimitExceeded)?;
-            if after_tile == 0 {
+            if est_pic > after_tile {
                 return Err(DecodeError::MemoryLimitExceeded);
             }
             let mut pic = self.dpb.allocate_picture_from_sps(&active_sps, poc, pts)?;
@@ -291,6 +303,8 @@ impl Decoder {
                 prev_header: sh.clone(),
                 cu_depth,
                 curr_slice_id: sh.slice_segment_address,
+                next_ctb_ts: 0,
+                pending_tid0: (next_low, next_high),
                 complete: false,
                 saved_ctxs: None,
             });
@@ -338,6 +352,8 @@ impl Decoder {
                 usize::try_from(ordering.max_num_reorder_pics).unwrap_or(0),
                 usize::try_from(ordering.max_dec_pic_buffering_minus1).unwrap_or(0),
             )?;
+            self.prev_tid0_low = finished.pending_tid0.0;
+            self.prev_tid0_high = finished.pending_tid0.1;
             self.first_pic_decoded = true;
         }
         Ok(())
@@ -383,6 +399,9 @@ impl Decoder {
             .ok_or(DecodeError::Invalid(
                 "slice_segment_address out of tile grid",
             ))?;
+        if ctb_ts != pending.next_ctb_ts {
+            return Err(DecodeError::Invalid("non-contiguous slice_segment_address"));
+        }
         let total_ctbs = pending.tile_grid.ts_to_rs.len();
         let ctb_size =
             usize::try_from(pending.sps.ctb_size).map_err(|_| DecodeError::Overflow("ctb_size"))?;
@@ -469,7 +488,8 @@ impl Decoder {
                                 .grid4_idx(ctb_size, (next_rs / pic_w_ctbs - 1) * ctb_size)
                                 .is_some_and(|idx| {
                                     let dbf = pending.pic.deblock[idx];
-                                    dbf.slice_addr == pending.curr_slice_id
+                                    dbf.has(DBF_DECODED)
+                                        && dbf.slice_addr == pending.curr_slice_id
                                         && dbf.tile_id == next_tile
                                 });
                         if tr_avail {
@@ -496,6 +516,7 @@ impl Decoder {
             return Err(DecodeError::Truncated("missing end_of_slice_segment_flag"));
         }
         pending.saved_ctxs = Some(ctxs);
+        pending.next_ctb_ts = ctb_ts;
         if ctb_ts >= total_ctbs {
             pending.complete = true;
         }
