@@ -16,7 +16,7 @@ use crate::dec::dpb::{
 };
 use crate::dec::inter::{
     PartMode, PuCtx, decode_inter_part_mode, decode_mvd, derive_amvp_mv, derive_merge_candidate,
-    mc_predict_pu,
+    max_inter_scratch_bytes, mc_predict_pu,
 };
 use crate::dec::intra::{
     IntraRefCtx, MODE_DC, derive_chroma_intra_mode, derive_luma_mpm_list, predict_intra_block,
@@ -58,6 +58,9 @@ struct PendingPic {
     ref_lists: RefPicLists,
     /// Per-independent-slice loop-filter parameters for picture-end deblock/SAO.
     slice_filters: Vec<SliceFilterMeta>,
+    /// Reserved worst-case scratch bytes for SAO rows and inter interpolation.
+    sao_scratch_bytes: usize,
+    inter_scratch_bytes: usize,
     /// Current independent slice address (for intra/inter neighbor checks).
     curr_slice_id: u32,
     /// Next expected tile-scan CTB address for slice-segment contiguity.
@@ -312,6 +315,10 @@ impl Decoder {
                 .map_err(|_| DecodeError::Overflow("cu_depth grid overflow"))?;
             let width = usize::try_from(active_sps.width)
                 .map_err(|_| DecodeError::Overflow("sps width"))?;
+            let height = usize::try_from(active_sps.height)
+                .map_err(|_| DecodeError::Overflow("sps height"))?;
+            let ctb_size = usize::try_from(active_sps.ctb_size)
+                .map_err(|_| DecodeError::Overflow("ctb_size"))?;
             let sao_scratch_bytes = if active_sps.sao_enabled {
                 width
                     .checked_mul(3)
@@ -320,14 +327,15 @@ impl Decoder {
             } else {
                 0
             };
+            let inter_scratch_bytes = max_inter_scratch_bytes(ctb_size)
+                .ok_or(DecodeError::Overflow("inter scratch overflow"))?;
+            let init_slice_filter_bytes = size_of::<SliceFilterMeta>();
             let side_bytes = depth_bytes
                 .checked_mul(2)
                 .and_then(|v| v.checked_add(sao_scratch_bytes))
+                .and_then(|v| v.checked_add(inter_scratch_bytes))
+                .and_then(|v| v.checked_add(init_slice_filter_bytes))
                 .ok_or(DecodeError::Overflow("CU side grid overflow"))?;
-            let height = usize::try_from(active_sps.height)
-                .map_err(|_| DecodeError::Overflow("sps height"))?;
-            let ctb_size = usize::try_from(active_sps.ctb_size)
-                .map_err(|_| DecodeError::Overflow("ctb_size"))?;
             let est_pic =
                 Picture::estimate_bytes(width, height, active_sps.chroma_format_idc, ctb_size)?;
             let budget = self.dpb.memory_budget_bytes();
@@ -367,7 +375,11 @@ impl Decoder {
                 .try_reserve_exact(depth_bytes)
                 .map_err(|_| DecodeError::Allocation("skip_grid"))?;
             skip_grid.resize(depth_bytes, false);
-            let slice_filters = vec![SliceFilterMeta::from_header(&sh)];
+            let mut slice_filters = Vec::new();
+            slice_filters
+                .try_reserve_exact(1)
+                .map_err(|_| DecodeError::Allocation("slice_filters"))?;
+            slice_filters.push(SliceFilterMeta::from_header(&sh));
 
             self.pending = Some(PendingPic {
                 pic,
@@ -380,6 +392,8 @@ impl Decoder {
                 rps,
                 ref_lists,
                 slice_filters,
+                sao_scratch_bytes,
+                inter_scratch_bytes,
                 curr_slice_id: sh.slice_segment_address,
                 next_ctb_ts: 0,
                 pending_tid0: (next_low, next_high),
@@ -418,6 +432,32 @@ impl Decoder {
                     pending.ref_lists = build_ref_pic_lists(&sh, &pending.rps, &self.dpb)?;
                     pending.curr_slice_id = sh.slice_segment_address;
                     pending.prev_header = sh.clone();
+                    if pending.slice_filters.len() == pending.slice_filters.capacity() {
+                        let cap = pending.slice_filters.capacity();
+                        let grow = if cap == 0 {
+                            1
+                        } else if cap < 4096 {
+                            cap
+                        } else {
+                            1024
+                        };
+                        let new_cap = cap
+                            .checked_add(grow)
+                            .ok_or(DecodeError::Overflow("slice_filters capacity overflow"))?;
+                        let total_pending = pending_bytes(pending, new_cap)?;
+                        let budget = self.dpb.memory_budget_bytes();
+                        let retained = self.dpb.retained_bytes();
+                        if budget
+                            .checked_sub(retained)
+                            .is_none_or(|rem| total_pending > rem)
+                        {
+                            return Err(DecodeError::MemoryLimitExceeded);
+                        }
+                        pending
+                            .slice_filters
+                            .try_reserve_exact(grow)
+                            .map_err(|_| DecodeError::Allocation("slice_filters"))?;
+                    }
                     pending
                         .slice_filters
                         .push(SliceFilterMeta::from_header(&sh));
@@ -448,6 +488,7 @@ impl Decoder {
                 &finished.sps,
                 &finished.pps,
                 &finished.slice_filters,
+                &finished.tile_grid.rs_to_ts,
             )?;
             let tid = usize::from(finished.sps.max_sub_layers_minus1);
             let ordering = finished.sps.ordering[tid];
@@ -711,6 +752,22 @@ impl Decoder {
         }
         Ok(())
     }
+}
+
+fn pending_bytes(pending: &PendingPic, filter_cap: usize) -> DecodeResult<usize> {
+    let filter_bytes = filter_cap
+        .checked_mul(size_of::<SliceFilterMeta>())
+        .ok_or(DecodeError::Overflow("slice_filters bytes overflow"))?;
+    pending
+        .pic
+        .byte_footprint()
+        .checked_add(pending.tile_grid.byte_footprint())
+        .and_then(|v| v.checked_add(pending.cu_depth.capacity()))
+        .and_then(|v| v.checked_add(pending.skip_grid.capacity()))
+        .and_then(|v| v.checked_add(pending.sao_scratch_bytes))
+        .and_then(|v| v.checked_add(pending.inter_scratch_bytes))
+        .and_then(|v| v.checked_add(filter_bytes))
+        .ok_or(DecodeError::Overflow("pending picture bytes overflow"))
 }
 
 fn validate_slice_supported(sh: &SliceHeader) -> DecodeResult<()> {

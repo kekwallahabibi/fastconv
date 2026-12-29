@@ -281,7 +281,7 @@ fn sha256_hex(input: &[u8]) -> String {
     out
 }
 
-fn pack_frame(frame: &Frame, bit_depth: u8) -> Vec<u8> {
+fn pack_frame(frame: &Frame, bit_depth: u8) -> DecodeResult<Vec<u8>> {
     let pic = frame.picture();
     let (cx, cy) = (pic.crop.0, pic.crop.1);
     let mut out = Vec::new();
@@ -292,14 +292,19 @@ fn pack_frame(frame: &Frame, bit_depth: u8) -> Vec<u8> {
             for x in 0..frame.width / div {
                 let s = plane.data[row + x];
                 if bit_depth == 8 {
-                    out.push(u8::try_from(s).unwrap_or(u8::MAX));
+                    let byte = u8::try_from(s)
+                        .map_err(|_| DecodeError::Invalid("8-bit sample exceeds 255"))?;
+                    out.push(byte);
                 } else {
+                    if s > 1023 {
+                        return Err(DecodeError::Invalid("10-bit sample exceeds 1023"));
+                    }
                     out.extend_from_slice(&s.to_le_bytes());
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn parse_first_sps_pps(bytes: &[u8]) -> DecodeResult<(Sps, Pps)> {
@@ -411,7 +416,7 @@ fn ipb_matrix_matches_reference_sha256_bit_exactly() -> DecodeResult<()> {
                         assert_eq!(p.planes[0].data[32 * s + 64], 206);
                     }
                     nframes += 1;
-                    actual.extend_from_slice(&pack_frame(&f, case.bit_depth));
+                    actual.extend_from_slice(&pack_frame(&f, case.bit_depth)?);
                 }
                 Err(DecodeError::Eof) => break,
                 Err(e) => return Err(e),

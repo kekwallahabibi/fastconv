@@ -60,8 +60,7 @@ pub fn apply_deblock_picture(
             if bs == 2 && x.is_multiple_of(16) && y.is_multiple_of(8) {
                 let chroma_offsets = [pps.cb_qp_offset, pps.cr_qp_offset];
                 for (ci, &off) in chroma_offsets.iter().enumerate() {
-                    let q_pi = (qp_avg + off).clamp(0, 57);
-                    let qp_c = i32::from(CHROMA_QP_TABLE[usize::try_from(q_pi).unwrap_or(0)]);
+                    let qp_c = map_deblock_chroma_qp(qp_avg + off);
                     let q_tc_c = (qp_c + 2 + meta.tc_offset_div2 * 2).clamp(0, 53);
                     let tc_c = i32::from(TC_TABLE[usize::try_from(q_tc_c).unwrap_or(0)]) << shift_c;
                     if tc_c != 0 {
@@ -110,8 +109,7 @@ pub fn apply_deblock_picture(
             if bs == 2 && y.is_multiple_of(16) && x.is_multiple_of(8) {
                 let chroma_offsets = [pps.cb_qp_offset, pps.cr_qp_offset];
                 for (ci, &off) in chroma_offsets.iter().enumerate() {
-                    let q_pi = (qp_avg + off).clamp(0, 57);
-                    let qp_c = i32::from(CHROMA_QP_TABLE[usize::try_from(q_pi).unwrap_or(0)]);
+                    let qp_c = map_deblock_chroma_qp(qp_avg + off);
                     let q_tc_c = (qp_c + 2 + meta.tc_offset_div2 * 2).clamp(0, 53);
                     let tc_c = i32::from(TC_TABLE[usize::try_from(q_tc_c).unwrap_or(0)]) << shift_c;
                     if tc_c != 0 {
@@ -129,6 +127,17 @@ pub fn apply_deblock_picture(
                 }
             }
         }
+    }
+}
+
+/// Maps unclamped `qPi` to `QpC` for chroma deblocking (§8.7.2.5.2, Table 8-10).
+fn map_deblock_chroma_qp(q_pi: i32) -> i32 {
+    if q_pi < 30 {
+        q_pi
+    } else if q_pi <= 57 {
+        i32::from(CHROMA_QP_TABLE[usize::try_from(q_pi).unwrap_or(0)])
+    } else {
+        q_pi - 6
     }
 }
 
@@ -428,5 +437,20 @@ fn filter_chroma_edge(
         if !q_skip {
             plane.data[q0_idx] = u16::try_from((q0 - d_clip).clamp(0, max_val)).unwrap_or(0);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::map_deblock_chroma_qp;
+
+    #[test]
+    fn chroma_qp_mapping_preserves_negative_and_above_57() {
+        assert_eq!(map_deblock_chroma_qp(-6), -6);
+        assert_eq!(map_deblock_chroma_qp(0), 0);
+        assert_eq!(map_deblock_chroma_qp(29), 29);
+        assert_eq!(map_deblock_chroma_qp(30), 29);
+        assert_eq!(map_deblock_chroma_qp(57), 51);
+        assert_eq!(map_deblock_chroma_qp(63), 57);
     }
 }

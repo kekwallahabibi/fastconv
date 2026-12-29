@@ -357,6 +357,14 @@ pub fn derive_merge_candidate(
 
     // Temporal merge candidate (TMVP, §8.5.3.2.8).
     if count < max_cand && sh.slice_temporal_mvp_enabled {
+        let eff_pu = PuCtx {
+            xp: base_x,
+            yp: base_y,
+            pw: width,
+            ph: height,
+            part_idx: eff_part_idx,
+            ..pu
+        };
         let mut tmvp = MvField {
             ref_idx: [0, if sh.slice_type == SliceType::B { 0 } else { -1 }],
             pred_flag: [false, false],
@@ -365,7 +373,7 @@ pub fn derive_merge_candidate(
         let mut any_tmvp = false;
         if let Some(entry) = ref_lists.l0.first()
             && let Some(mv0) =
-                derive_col_mv(pic, sh, ref_lists, pu, 0, entry.poc, entry.is_long_term)
+                derive_col_mv(pic, sh, ref_lists, eff_pu, 0, entry.poc, entry.is_long_term)
         {
             tmvp.pred_flag[0] = true;
             tmvp.ref_idx[0] = 0;
@@ -377,7 +385,7 @@ pub fn derive_merge_candidate(
         if sh.slice_type == SliceType::B
             && let Some(entry) = ref_lists.l1.first()
             && let Some(mv1) =
-                derive_col_mv(pic, sh, ref_lists, pu, 1, entry.poc, entry.is_long_term)
+                derive_col_mv(pic, sh, ref_lists, eff_pu, 1, entry.poc, entry.is_long_term)
         {
             tmvp.pred_flag[1] = true;
             tmvp.ref_idx[1] = 0;
@@ -534,19 +542,25 @@ pub fn derive_amvp_mv(
             }
         }
     }
-    if !found_a && !target_lt {
+    if !found_a {
         for &(nx, ny) in &a_coords {
             if let Some(mf) = avail_inter_neighbor(pic, pu, nx, ny, false) {
                 for l in [list, other_list] {
-                    if mf.pred_flag[l] && !mf.is_long_term[l] {
-                        let td = pic.poc.wrapping_sub(mf.ref_poc[l]).clamp(-128, 127);
-                        let tb = pic.poc.wrapping_sub(target_poc).clamp(-128, 127);
-                        if td != 0 {
-                            preds[count] = scale_mv(mf.mv[l], td, tb);
-                            count += 1;
-                            is_scaled_a = true;
-                            break;
-                        }
+                    if mf.pred_flag[l] && mf.is_long_term[l] == target_lt {
+                        let mv = if target_lt {
+                            mf.mv[l]
+                        } else {
+                            let td = pic.poc.wrapping_sub(mf.ref_poc[l]).clamp(-128, 127);
+                            let tb = pic.poc.wrapping_sub(target_poc).clamp(-128, 127);
+                            if td == 0 {
+                                continue;
+                            }
+                            scale_mv(mf.mv[l], td, tb)
+                        };
+                        preds[count] = mv;
+                        count += 1;
+                        is_scaled_a = true;
+                        break;
                     }
                 }
                 if is_scaled_a {
@@ -581,31 +595,31 @@ pub fn derive_amvp_mv(
         }
     }
     // Per §8.5.3.2.6, when neither A0 nor A1 is available (isScaledFlagLX == 0),
-    // an unscaled B hit is promoted to slot A and the scaled B pass STILL runs
-    // over B0, B1, B2 taking the first short-term neighbor (same-POC scales to
-    // itself and is deduplicated against preds[0], preventing lower-priority
-    // neighbors from overriding it).
-    if !any_a_avail && !target_lt && count < 2 {
+    // an unscaled B hit is promoted to slot A and the fallback B pass STILL runs
+    // over B0, B1, B2 taking the first neighbor with matching long-term status
+    // (long-term or same-POC copies unscaled and deduplicates against preds[0]).
+    if !any_a_avail && count < 2 {
         let mut done_b = false;
         for &(nx, ny) in &b_coords {
             if let Some(mf) = avail_inter_neighbor(pic, pu, nx, ny, false) {
                 for l in [list, other_list] {
-                    if mf.pred_flag[l] && !mf.is_long_term[l] {
-                        let td = pic.poc.wrapping_sub(mf.ref_poc[l]).clamp(-128, 127);
-                        let tb = pic.poc.wrapping_sub(target_poc).clamp(-128, 127);
-                        if td != 0 {
-                            let mv = if mf.ref_poc[l] == target_poc {
-                                mf.mv[l]
-                            } else {
-                                scale_mv(mf.mv[l], td, tb)
-                            };
-                            if count == 0 || preds[0] != mv {
-                                preds[count] = mv;
-                                count += 1;
+                    if mf.pred_flag[l] && mf.is_long_term[l] == target_lt {
+                        let mv = if target_lt || mf.ref_poc[l] == target_poc {
+                            mf.mv[l]
+                        } else {
+                            let td = pic.poc.wrapping_sub(mf.ref_poc[l]).clamp(-128, 127);
+                            let tb = pic.poc.wrapping_sub(target_poc).clamp(-128, 127);
+                            if td == 0 {
+                                continue;
                             }
-                            done_b = true;
-                            break;
+                            scale_mv(mf.mv[l], td, tb)
+                        };
+                        if count == 0 || preds[0] != mv {
+                            preds[count] = mv;
+                            count += 1;
                         }
+                        done_b = true;
+                        break;
                     }
                 }
                 if done_b {
@@ -615,11 +629,11 @@ pub fn derive_amvp_mv(
         }
     }
 
-    // Temporal candidate if fewer than 2 predictors.
+    // Per §8.5.3.2.5, append the temporal candidate when fewer than 2 spatial
+    // predictors exist without pruning it against slot 0.
     if count < 2
         && sh.slice_temporal_mvp_enabled
         && let Some(mv_col) = derive_col_mv(pic, sh, ref_lists, pu, list, target_poc, target_lt)
-        && (count == 0 || preds[0] != mv_col)
     {
         preds[count] = mv_col;
     }
@@ -725,8 +739,22 @@ pub fn scale_mv(mv: Mv, td: i32, tb: i32) -> Mv {
 
 fn same_motion(a: MvField, b: MvField) -> bool {
     a.pred_flag == b.pred_flag
-        && (!a.pred_flag[0] || (a.ref_poc[0] == b.ref_poc[0] && a.mv[0] == b.mv[0]))
-        && (!a.pred_flag[1] || (a.ref_poc[1] == b.ref_poc[1] && a.mv[1] == b.mv[1]))
+        && (!a.pred_flag[0] || (a.ref_idx[0] == b.ref_idx[0] && a.mv[0] == b.mv[0]))
+        && (!a.pred_flag[1] || (a.ref_idx[1] == b.ref_idx[1] && a.mv[1] == b.mv[1]))
+}
+
+/// Worst-case simultaneously live heap bytes allocated inside [`mc_predict_pu`]
+/// (two luma prediction buffers plus one 2D 8-tap temp buffer; 50,944 bytes at
+/// 64×64 CTB).
+#[must_use]
+pub fn max_inter_scratch_bytes(ctb_size: usize) -> Option<usize> {
+    let max_cb = ctb_size.min(64);
+    let luma_len = max_cb.checked_mul(max_cb)?;
+    let tmp_len = max_cb.checked_mul(max_cb.checked_add(7)?)?;
+    luma_len
+        .checked_mul(2)?
+        .checked_add(tmp_len)?
+        .checked_mul(size_of::<i32>())
 }
 
 /// Generates motion-compensated luma and chroma predictions directly into
@@ -1203,6 +1231,210 @@ mod tests {
         let mf = derive_merge_candidate(&pic, &sh, &ref_lists, pu, 0);
         assert_eq!(mf.pred_flag, [true, false]);
         assert_eq!(mf.ref_idx, [0, -1]);
+        Ok(())
+    }
+
+    fn stamp_neighbor(pic: &mut Picture, x: usize, y: usize, mf: MvField) {
+        if let Some(idx) = pic.grid4_idx(x, y) {
+            pic.pred_mode[idx] = BlockPredMode::Inter;
+            pic.mv_field[idx] = mf;
+            pic.deblock[idx].set(DBF_DECODED);
+        }
+    }
+
+    #[test]
+    fn merge_8x8_par_merge_tmvp_uses_cu_geometry() -> DecodeResult<()> {
+        let pic = dummy_pic(2)?;
+        let mut col = dummy_pic(1)?;
+        let mf_0_0 = MvField {
+            ref_poc: [0, -1],
+            ref_idx: [0, -1],
+            mv: [Mv { x: 11, y: 0 }, Mv::default()],
+            pred_flag: [true, false],
+            is_long_term: [false, false],
+        };
+        let mf_16_0 = MvField {
+            ref_poc: [0, -1],
+            ref_idx: [0, -1],
+            mv: [Mv { x: 22, y: 0 }, Mv::default()],
+            pred_flag: [true, false],
+            is_long_term: [false, false],
+        };
+        stamp_neighbor(&mut col, 0, 0, mf_0_0);
+        stamp_neighbor(&mut col, 16, 0, mf_16_0);
+        let r0 = Arc::new(col);
+        let ref_lists = RefPicLists {
+            l0: vec![RefPicListEntry {
+                poc: 1,
+                is_long_term: false,
+                pic: r0,
+            }],
+            l1: Vec::new(),
+        };
+        let sh = SliceHeader {
+            slice_type: SliceType::P,
+            max_num_merge_cand: 5,
+            slice_temporal_mvp_enabled: true,
+            ..SliceHeader::default()
+        };
+        let pu = PuCtx {
+            cu_x0: 8,
+            cu_y0: 0,
+            cb_size: 8,
+            part_mode: PartMode::PNx2N,
+            part_idx: 0,
+            xp: 8,
+            yp: 0,
+            pw: 4,
+            ph: 8,
+            ctb_size: 64,
+            slice_id: 0,
+            tile_id: 0,
+            log2_par_merge: 3,
+        };
+        let mf = derive_merge_candidate(&pic, &sh, &ref_lists, pu, 0);
+        assert_eq!(mf.mv[0], Mv { x: 22, y: 0 });
+        Ok(())
+    }
+
+    #[test]
+    fn amvp_retains_long_term_spatial_and_matching_temporal() -> DecodeResult<()> {
+        let mut pic = dummy_pic(5)?;
+        let mut col = dummy_pic(4)?;
+        let lt_a = MvField {
+            ref_poc: [1, -1],
+            ref_idx: [0, -1],
+            mv: [Mv { x: 4, y: 0 }, Mv::default()],
+            pred_flag: [true, false],
+            is_long_term: [true, false],
+        };
+        let lt_b = MvField {
+            ref_poc: [2, -1],
+            ref_idx: [0, -1],
+            mv: [Mv { x: 8, y: 0 }, Mv::default()],
+            pred_flag: [true, false],
+            is_long_term: [true, false],
+        };
+        // A1 at (7, 15) has long-term POC 1 while target is long-term POC 3.
+        stamp_neighbor(&mut pic, 7, 15, lt_a);
+        stamp_neighbor(&mut col, 16, 16, lt_a);
+        let r_lt = Arc::new(col);
+        let ref_lists = RefPicLists {
+            l0: vec![RefPicListEntry {
+                poc: 3,
+                is_long_term: true,
+                pic: r_lt,
+            }],
+            l1: Vec::new(),
+        };
+        let sh = SliceHeader {
+            slice_type: SliceType::P,
+            slice_temporal_mvp_enabled: true,
+            ..SliceHeader::default()
+        };
+        let pu = PuCtx {
+            cu_x0: 8,
+            cu_y0: 8,
+            cb_size: 8,
+            part_mode: PartMode::P2Nx2N,
+            part_idx: 0,
+            xp: 8,
+            yp: 8,
+            pw: 8,
+            ph: 8,
+            ctb_size: 64,
+            slice_id: 0,
+            tile_id: 0,
+            log2_par_merge: 2,
+        };
+        // Slot 0 comes from unscaled long-term A1; slot 1 keeps identical TMVP.
+        assert_eq!(
+            derive_amvp_mv(&pic, &sh, &ref_lists, pu, 0, 0, 0),
+            Mv { x: 4, y: 0 }
+        );
+        assert_eq!(
+            derive_amvp_mv(&pic, &sh, &ref_lists, pu, 0, 0, 1),
+            Mv { x: 4, y: 0 }
+        );
+
+        // With A unavailable, unscaled long-term B0 at (16, 7) populates slot 0.
+        let mut pic_b = dummy_pic(5)?;
+        stamp_neighbor(&mut pic_b, 16, 7, lt_b);
+        assert_eq!(
+            derive_amvp_mv(&pic_b, &sh, &ref_lists, pu, 0, 0, 0),
+            Mv { x: 8, y: 0 }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn merge_pruning_compares_ref_idx_not_poc() -> DecodeResult<()> {
+        let mut pic = dummy_pic(2)?;
+        let r0 = Arc::new(dummy_pic(0)?);
+        let ref_lists = RefPicLists {
+            l0: vec![
+                RefPicListEntry {
+                    poc: 0,
+                    is_long_term: false,
+                    pic: Arc::clone(&r0),
+                },
+                RefPicListEntry {
+                    poc: 1,
+                    is_long_term: false,
+                    pic: Arc::clone(&r0),
+                },
+                RefPicListEntry {
+                    poc: 0,
+                    is_long_term: false,
+                    pic: r0,
+                },
+            ],
+            l1: Vec::new(),
+        };
+        let a1 = MvField {
+            ref_poc: [0, -1],
+            ref_idx: [0, -1],
+            mv: [Mv { x: 4, y: 0 }, Mv::default()],
+            pred_flag: [true, false],
+            is_long_term: [false, false],
+        };
+        let b1 = MvField {
+            ref_poc: [0, -1],
+            ref_idx: [2, -1],
+            mv: [Mv { x: 4, y: 0 }, Mv::default()],
+            pred_flag: [true, false],
+            is_long_term: [false, false],
+        };
+        stamp_neighbor(&mut pic, 7, 15, a1);
+        stamp_neighbor(&mut pic, 15, 7, b1);
+        let sh = SliceHeader {
+            slice_type: SliceType::P,
+            max_num_merge_cand: 5,
+            ..SliceHeader::default()
+        };
+        let pu = PuCtx {
+            cu_x0: 8,
+            cu_y0: 8,
+            cb_size: 8,
+            part_mode: PartMode::P2Nx2N,
+            part_idx: 0,
+            xp: 8,
+            yp: 8,
+            pw: 8,
+            ph: 8,
+            ctb_size: 64,
+            slice_id: 0,
+            tile_id: 0,
+            log2_par_merge: 2,
+        };
+        assert_eq!(
+            derive_merge_candidate(&pic, &sh, &ref_lists, pu, 0).ref_idx[0],
+            0
+        );
+        assert_eq!(
+            derive_merge_candidate(&pic, &sh, &ref_lists, pu, 1).ref_idx[0],
+            2
+        );
         Ok(())
     }
 }

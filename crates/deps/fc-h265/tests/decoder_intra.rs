@@ -115,7 +115,7 @@ const CASES: &[FixtureCase] = &[
     },
 ];
 
-fn pack_frame_raw(frame: &Frame, bit_depth: u8) -> Vec<u8> {
+fn pack_frame_raw(frame: &Frame, bit_depth: u8) -> DecodeResult<Vec<u8>> {
     let pic = frame.picture();
     let (cx, cy) = (pic.crop.0, pic.crop.1);
     let (w, h) = (frame.width, frame.height);
@@ -131,14 +131,19 @@ fn pack_frame_raw(frame: &Frame, bit_depth: u8) -> Vec<u8> {
             for x in 0..pw {
                 let s = plane.data[row + x];
                 if bit_depth == 8 {
-                    out.push(u8::try_from(s).unwrap_or(u8::MAX));
+                    let byte = u8::try_from(s)
+                        .map_err(|_| DecodeError::Invalid("8-bit sample exceeds 255"))?;
+                    out.push(byte);
                 } else {
+                    if s > 1023 {
+                        return Err(DecodeError::Invalid("10-bit sample exceeds 1023"));
+                    }
                     out.extend_from_slice(&s.to_le_bytes());
                 }
             }
         }
     }
-    out
+    Ok(out)
 }
 
 const SHA256_K: [u32; 64] = [
@@ -384,7 +389,7 @@ fn i_slice_matrix_matches_reference_sha256_bit_exactly() -> DecodeResult<()> {
             "{}",
             case.name
         );
-        let raw = pack_frame_raw(&frame, case.bit_depth);
+        let raw = pack_frame_raw(&frame, case.bit_depth)?;
         let digest = sha256_hex(&raw);
         assert_eq!(digest, case.expected_sha256, "mismatch for {}", case.name);
         assert!(matches!(dec.next_frame(), Err(DecodeError::Eof)));

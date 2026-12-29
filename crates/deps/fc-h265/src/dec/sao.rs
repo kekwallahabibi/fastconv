@@ -204,6 +204,7 @@ pub fn apply_sao_picture(
     sps: &Sps,
     pps: &Pps,
     slice_meta: &[SliceFilterMeta],
+    rs_to_ts: &[usize],
 ) -> DecodeResult<()> {
     let any_sao = slice_meta.iter().any(|m| m.sao_luma || m.sao_chroma);
     if !any_sao {
@@ -348,6 +349,7 @@ pub fn apply_sao_picture(
                             a_row * sub,
                             across_tiles,
                             slice_meta,
+                            rs_to_ts,
                         ) || !neighbor_filterable(
                             deblock,
                             grid_cols,
@@ -357,6 +359,7 @@ pub fn apply_sao_picture(
                             b_row * sub,
                             across_tiles,
                             slice_meta,
+                            rs_to_ts,
                         ) {
                             continue;
                         }
@@ -410,6 +413,7 @@ fn neighbor_filterable(
     ny: usize,
     across_tiles: bool,
     slice_meta: &[SliceFilterMeta],
+    rs_to_ts: &[usize],
 ) -> bool {
     let idx = (ny / 4) * grid_w4 + (nx / 4);
     let Some(nd) = deblock.get(idx) else {
@@ -419,12 +423,18 @@ fn neighbor_filterable(
         return false;
     }
     if nd.slice_addr != cur_slice {
-        // Cross-slice filtering follows the slice owning the higher-address block
-        // (matching §8.7.3.2).
-        let owner = if cur_slice > nd.slice_addr {
-            cur_slice
-        } else {
-            nd.slice_addr
+        // Cross-slice filtering follows the slice that is later in decoding
+        // (tile-scan) order (§8.7.3.2).
+        let cur_ts = usize::try_from(cur_slice)
+            .ok()
+            .and_then(|rs| rs_to_ts.get(rs).copied());
+        let nd_ts = usize::try_from(nd.slice_addr)
+            .ok()
+            .and_then(|rs| rs_to_ts.get(rs).copied());
+        let owner = match (cur_ts, nd_ts) {
+            (Some(cur), Some(nbr)) if cur >= nbr => cur_slice,
+            (Some(_), Some(_)) => nd.slice_addr,
+            _ => cur_slice.max(nd.slice_addr),
         };
         let allowed =
             SliceFilterMeta::lookup(slice_meta, owner).is_none_or(|m| m.loop_filter_across_slices);
@@ -433,4 +443,37 @@ fn neighbor_filterable(
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SliceFilterMeta, neighbor_filterable};
+    use crate::dec::dpb::DeblockInfo;
+
+    #[test]
+    fn cross_slice_owner_follows_tile_scan_decoding_order() {
+        // Two tile columns over 4x2 CTBs: raster 4 maps to tile-scan 2 while
+        // raster 2 maps to tile-scan 4, so slice 2 is decoded after slice 4.
+        let rs_to_ts = [0, 1, 4, 5, 2, 3, 6, 7];
+        let meta = [
+            SliceFilterMeta {
+                slice_addr: 2,
+                loop_filter_across_slices: false,
+                ..SliceFilterMeta::default()
+            },
+            SliceFilterMeta {
+                slice_addr: 4,
+                loop_filter_across_slices: true,
+                ..SliceFilterMeta::default()
+            },
+        ];
+        let deblock = [DeblockInfo {
+            slice_addr: 2,
+            tile_id: 1,
+            ..DeblockInfo::default()
+        }];
+        assert!(!neighbor_filterable(
+            &deblock, 1, 4, 0, 0, 0, true, &meta, &rs_to_ts
+        ));
+    }
 }
