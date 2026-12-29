@@ -115,6 +115,8 @@ pub const DBF_VERT_PU_EDGE: u8 = 1 << 2;
 pub const DBF_HORIZ_PU_EDGE: u8 = 1 << 3;
 pub const DBF_NON_ZERO_LUMA: u8 = 1 << 4;
 pub const DBF_NO_LOOP_FILTER: u8 = 1 << 5;
+pub const DBF_DECODED: u8 = 1 << 6;
+pub const DBF_MODE_VALID: u8 = 1 << 7;
 
 /// Deblocking edge flags recorded on the 4×4 grid (matches vertical/horizontal
 /// transform/PU boundaries on the 8×8 deblocking grid).

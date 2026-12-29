@@ -280,8 +280,8 @@ impl<'a> CabacDecoder<'a> {
 
     /// Aligns the raw bitstream cursor for `pcm_sample` (§9.3.4.3.5) and
     /// returns the byte offset immediately after the pulled CABAC state and
-    /// `pcm_alignment_zero_bit` padding (to be cross-checked against a real
-    /// libx265 `--pcm` bitstream when I-slice PCM decoding lands in PR 2/4).
+    /// `pcm_alignment_zero_bit` padding (verified bit-exact against both
+    /// external decoders on `fc_h265_i8_16x16_pcm.h265`).
     #[must_use]
     pub fn align_for_pcm(&self) -> usize {
         let pulled_bits = self
