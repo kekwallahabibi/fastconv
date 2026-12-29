@@ -30,6 +30,155 @@ const SKIP_ADAPTIVE_LF_SMOOTHING: u64 = 0x80;
 const NUM_BLOCK_CONTEXTS: usize = 3; // 0 = Y, 1 = X, 2 = B
 const NUM_AC_CONTEXTS: usize = NUM_BLOCK_CONTEXTS * (37 + ZERO_DENSITY_CONTEXT_COUNT);
 const NUM_AC_CLUSTERS: usize = 7;
+const MAX_AC_TOKENS_PER_BLOCK: usize = 3 * (1 + 63);
+const AC_GROW_STEP_TOKENS: usize = (1024 * 1024) / std::mem::size_of::<Token>();
+const ANS_TABLE_RETAINED_PER_CLUSTER: usize = 256 * 2 + 256 * 2 + 4096 * 2;
+const ANS_TABLE_BUILD_SCRATCH_PER_CLUSTER: usize =
+    256 * 8 + 256 * 8 + 256 * std::mem::size_of::<usize>() * 2 + 256 * 2;
+const HUFFMAN_MAX_TOKEN_BOUND: usize = 128; // pack_signed(i32) with HybridUintConfig(4, 2, 0)
+const HUFFMAN_RETAINED_PER_CLUSTER: usize = HUFFMAN_MAX_TOKEN_BOUND * 8;
+const HUFFMAN_BUILD_SCRATCH_PER_CLUSTER: usize =
+    HUFFMAN_MAX_TOKEN_BOUND * 8 + HUFFMAN_MAX_TOKEN_BOUND * 2 * std::mem::size_of::<usize>() + 1024;
+
+/// Live working-memory accountant enforcing `EncodeConfig::max_working_bytes`
+/// across coexisting planes, maps, token buffers, entropy tables, and sections.
+struct WorkingBudget {
+    limit: usize,
+    used: usize,
+}
+
+impl WorkingBudget {
+    const fn new(limit: usize) -> Self {
+        Self { limit, used: 0 }
+    }
+
+    const fn remaining(&self) -> usize {
+        self.limit.saturating_sub(self.used)
+    }
+
+    fn charge(&mut self, bytes: usize, label: &'static str) -> Result<()> {
+        let next = self
+            .used
+            .checked_add(bytes)
+            .ok_or(EncodeError::SizeOverflow)?;
+        if next > self.limit {
+            return Err(EncodeError::LimitExceeded(label));
+        }
+        self.used = next;
+        Ok(())
+    }
+
+    const fn release(&mut self, bytes: usize) {
+        self.used = self.used.saturating_sub(bytes);
+    }
+
+    fn cap_bytes<T>(vec: &Vec<T>) -> Result<usize> {
+        vec.capacity()
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or(EncodeError::SizeOverflow)
+    }
+
+    fn reserve_exact<T>(
+        &mut self,
+        vec: &mut Vec<T>,
+        additional: usize,
+        label: &'static str,
+    ) -> Result<()> {
+        let old_cap = vec.capacity();
+        let needed_len = vec
+            .len()
+            .checked_add(additional)
+            .ok_or(EncodeError::SizeOverflow)?;
+        if needed_len <= old_cap {
+            return Ok(());
+        }
+        let add_bytes = (needed_len - old_cap)
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or(EncodeError::SizeOverflow)?;
+        self.charge(add_bytes, label)?;
+        if let Err(err) = try_reserve_exact(vec, additional, label) {
+            self.release(add_bytes);
+            return Err(err);
+        }
+        let new_cap = vec.capacity();
+        if new_cap > needed_len {
+            let extra = (new_cap - needed_len)
+                .checked_mul(std::mem::size_of::<T>())
+                .ok_or(EncodeError::SizeOverflow)?;
+            self.charge(extra, label)?;
+        }
+        Ok(())
+    }
+
+    fn alloc_filled<T: Clone>(
+        &mut self,
+        len: usize,
+        value: T,
+        label: &'static str,
+    ) -> Result<Vec<T>> {
+        let req_bytes = len
+            .checked_mul(std::mem::size_of::<T>())
+            .ok_or(EncodeError::SizeOverflow)?;
+        self.charge(req_bytes, label)?;
+        let vec = match try_vec_filled(len, value, label) {
+            Ok(v) => v,
+            Err(err) => {
+                self.release(req_bytes);
+                return Err(err);
+            }
+        };
+        let actual_bytes = Self::cap_bytes(&vec)?;
+        if actual_bytes > req_bytes {
+            self.charge(actual_bytes - req_bytes, label)?;
+        }
+        Ok(vec)
+    }
+
+    fn release_vec<T>(&mut self, vec: Vec<T>) {
+        let bytes = vec.capacity().saturating_mul(std::mem::size_of::<T>());
+        drop(vec);
+        self.release(bytes);
+    }
+
+    fn release_vec_of_vecs<T>(&mut self, vecs: Vec<Vec<T>>) {
+        let mut bytes = vecs
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Vec<T>>());
+        for inner in &vecs {
+            bytes = bytes.saturating_add(inner.capacity().saturating_mul(std::mem::size_of::<T>()));
+        }
+        drop(vecs);
+        self.release(bytes);
+    }
+}
+
+fn entropy_header_bytes(use_ans: bool, num_clusters: usize) -> Result<(usize, usize)> {
+    let (retained_per, scratch_per) = if use_ans {
+        (
+            ANS_TABLE_RETAINED_PER_CLUSTER,
+            ANS_TABLE_BUILD_SCRATCH_PER_CLUSTER,
+        )
+    } else {
+        (
+            HUFFMAN_RETAINED_PER_CLUSTER,
+            HUFFMAN_BUILD_SCRATCH_PER_CLUSTER,
+        )
+    };
+    let retained = num_clusters
+        .checked_mul(retained_per)
+        .ok_or(EncodeError::SizeOverflow)?;
+    let scratch = num_clusters
+        .checked_mul(scratch_per)
+        .ok_or(EncodeError::SizeOverflow)?;
+    Ok((retained, scratch))
+}
+
+fn ans_chunks_scratch_bytes(token_count: usize) -> Result<usize> {
+    token_count
+        .checked_mul(2)
+        .and_then(|n| n.checked_mul(std::mem::size_of::<(u32, u8)>()))
+        .ok_or(EncodeError::SizeOverflow)
+}
 
 /// Explicit tuning flags for `VarDCT` encoding.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -85,14 +234,24 @@ fn check_vardct_working_budget(
 ) -> Result<()> {
     let blocks_w = width.div_ceil(8);
     let blocks_h = height.div_ceil(8);
+    let num_blocks = blocks_w
+        .checked_mul(blocks_h)
+        .ok_or(EncodeError::SizeOverflow)?;
     let padded_w = blocks_w.checked_mul(8).ok_or(EncodeError::SizeOverflow)?;
     let padded_h = blocks_h.checked_mul(8).ok_or(EncodeError::SizeOverflow)?;
     let padded_px = padded_w
         .checked_mul(padded_h)
         .ok_or(EncodeError::SizeOverflow)?;
-    // 3 XYB f32 planes + 3 DCT f32 planes + optional alpha i32 plane.
+    let cmap_len = blocks_w
+        .div_ceil(8)
+        .checked_mul(blocks_h.div_ceil(8))
+        .ok_or(EncodeError::SizeOverflow)?;
+    // Coexisting peak during DCT + map construction: XYB + DCT + optional alpha + raw_quant.
     let xyb_bytes = padded_px
-        .checked_mul(6 * std::mem::size_of::<f32>())
+        .checked_mul(3 * std::mem::size_of::<f32>())
+        .ok_or(EncodeError::SizeOverflow)?;
+    let dct_bytes = num_blocks
+        .checked_mul(std::mem::size_of::<[[f32; 64]; 3]>())
         .ok_or(EncodeError::SizeOverflow)?;
     let alpha_bytes = if format.has_alpha() {
         width
@@ -102,10 +261,21 @@ fn check_vardct_working_budget(
     } else {
         0
     };
-    let total = xyb_bytes
-        .checked_add(alpha_bytes)
+    // Maps + DC planes coexist with DCT before HF AC tokens drop DCT.
+    let maps_and_dc = num_blocks
+        .checked_mul(2 + 3 * std::mem::size_of::<i32>())
+        .and_then(|n| n.checked_add(cmap_len.checked_mul(2)?))
         .ok_or(EncodeError::SizeOverflow)?;
-    if total > max_working_bytes {
+    let peak_dct = xyb_bytes
+        .checked_add(dct_bytes)
+        .and_then(|n| n.checked_add(alpha_bytes))
+        .and_then(|n| n.checked_add(num_blocks))
+        .ok_or(EncodeError::SizeOverflow)?;
+    let peak_maps = dct_bytes
+        .checked_add(alpha_bytes)
+        .and_then(|n| n.checked_add(maps_and_dc))
+        .ok_or(EncodeError::SizeOverflow)?;
+    if peak_dct.max(peak_maps) > max_working_bytes {
         return Err(EncodeError::LimitExceeded(
             "VarDCT working buffers exceed max_working_bytes",
         ));
@@ -122,19 +292,19 @@ fn build_padded_xyb_and_alpha(
     width: usize,
     height: usize,
     format: PixelFormat,
-    blocks_w: usize,
-    blocks_h: usize,
+    geom: &GroupGeom,
     alpha_quant: u32,
+    budget: &mut WorkingBudget,
 ) -> Result<XybAndAlpha> {
-    let pw = blocks_w * 8;
-    let ph = blocks_h * 8;
+    let pw = geom.blocks_w * 8;
+    let ph = geom.blocks_h * 8;
     let p_len = pw.checked_mul(ph).ok_or(EncodeError::SizeOverflow)?;
-    let mut x_plane = try_vec_filled(p_len, 0.0f32, "VarDCT X plane")?;
-    let mut y_plane = try_vec_filled(p_len, 0.0f32, "VarDCT Y plane")?;
-    let mut b_plane = try_vec_filled(p_len, 0.0f32, "VarDCT B plane")?;
+    let mut x_plane = budget.alloc_filled(p_len, 0.0f32, "VarDCT X plane")?;
+    let mut y_plane = budget.alloc_filled(p_len, 0.0f32, "VarDCT Y plane")?;
+    let mut b_plane = budget.alloc_filled(p_len, 0.0f32, "VarDCT B plane")?;
     let mut alpha_plane = if format.has_alpha() {
         let len = width.checked_mul(height).ok_or(EncodeError::SizeOverflow)?;
-        Some(try_vec_filled(len, 0i32, "VarDCT alpha plane")?)
+        Some(budget.alloc_filled(len, 0i32, "VarDCT alpha plane")?)
     } else {
         None
     };
@@ -186,12 +356,13 @@ fn forward_dct_all_blocks(
     planes: &[Vec<f32>; 3],
     blocks_w: usize,
     blocks_h: usize,
+    budget: &mut WorkingBudget,
 ) -> Result<Vec<[[f32; 64]; 3]>> {
     let num_blocks = blocks_w
         .checked_mul(blocks_h)
         .ok_or(EncodeError::SizeOverflow)?;
     let mut blocks = Vec::new();
-    try_reserve_exact(&mut blocks, num_blocks, "VarDCT block array")?;
+    budget.reserve_exact(&mut blocks, num_blocks, "VarDCT block array")?;
     let pw = blocks_w * 8;
     for by in 0..blocks_h {
         for bx in 0..blocks_w {
@@ -231,6 +402,7 @@ fn quantize_dc_planes(
     global_scale: u32,
     quant_lf: u32,
     extra_precision: u32,
+    budget: &mut WorkingBudget,
 ) -> Result<[Vec<i32>; 3]> {
     let mul = (1u32 << extra_precision) as f32;
     let inv_quant_lf = (65_536.0 / global_scale as f32) / quant_lf as f32;
@@ -239,9 +411,9 @@ fn quantize_dc_planes(
         DEFAULT_LF_QUANT_FACTORS[1] * inv_quant_lf / mul,
         DEFAULT_LF_QUANT_FACTORS[2] * inv_quant_lf / mul,
     ];
-    let mut dc_y = try_vec_filled(num_blocks, 0i32, "DC Y")?;
-    let mut dc_x = try_vec_filled(num_blocks, 0i32, "DC X")?;
-    let mut dc_b = try_vec_filled(num_blocks, 0i32, "DC B")?;
+    let mut dc_y = budget.alloc_filled(num_blocks, 0i32, "DC Y")?;
+    let mut dc_x = budget.alloc_filled(num_blocks, 0i32, "DC X")?;
+    let mut dc_b = budget.alloc_filled(num_blocks, 0i32, "DC B")?;
     for i in 0..num_blocks {
         let qy = (dct_blocks[i][1][0] / fac[1])
             .round()
@@ -359,6 +531,7 @@ fn push_modular_rect(
     size: (usize, usize),
     predictor: Predictor,
     out: &mut Vec<Token>,
+    budget: &mut WorkingBudget,
 ) -> Result<()> {
     let (ox, oy) = origin;
     let (rw, rh) = size;
@@ -366,9 +539,9 @@ fn push_modular_rect(
         return Ok(());
     }
     let count = rw.checked_mul(rh).ok_or(EncodeError::SizeOverflow)?;
-    try_reserve_exact(out, count, "vardct modular tokens")?;
+    budget.reserve_exact(out, count, "vardct modular tokens")?;
     let mut local = Vec::new();
-    try_reserve_exact(&mut local, count, "vardct modular local")?;
+    budget.reserve_exact(&mut local, count, "vardct modular local")?;
     for ly in 0..rh {
         let row = (oy + ly) * stride + ox;
         for lx in 0..rw {
@@ -388,14 +561,15 @@ fn push_modular_rect(
             });
         }
     }
+    budget.release_vec(local);
     Ok(())
 }
 
 /// Builds the compact 1,485-entry AC context map partitioning contexts into 7 clusters:
 /// 0/1/2 = nonzero counts for Y/X/B, 3/4 = Y zero-density low/high, 5/6 = X/B zero-density low/high.
-fn build_ac_context_map() -> Result<Vec<u8>> {
+fn build_ac_context_map(budget: &mut WorkingBudget) -> Result<Vec<u8>> {
     const BUCKET_BASES: [usize; 8] = [0, 62, 124, 186, 246, 304, 360, 412];
-    let mut map = try_vec_filled(NUM_AC_CONTEXTS, 0u8, "AC context map")?;
+    let mut map = budget.alloc_filled(NUM_AC_CONTEXTS, 0u8, "AC context map")?;
     for bc in 0..NUM_BLOCK_CONTEXTS {
         for nz in 0..37 {
             map[nz * NUM_BLOCK_CONTEXTS + bc] = u8::try_from(bc).unwrap_or(0);
@@ -437,30 +611,52 @@ impl PreparedStream {
         ctx_map: &[u8],
         uint_configs: &[HybridUintConfig],
         bw: &mut BitWriter,
-    ) -> Result<Self> {
-        if use_ans {
-            Ok(Self::Ans(PreparedAns::write_header_multi(
-                token_slices,
-                num_contexts,
-                ctx_map,
-                uint_configs,
-                bw,
-            )?))
+        budget: &mut WorkingBudget,
+    ) -> Result<(Self, usize)> {
+        let (retained, scratch) = entropy_header_bytes(use_ans, uint_configs.len())?;
+        budget.charge(retained, "entropy tables")?;
+        if let Err(err) = budget.charge(scratch, "entropy header scratch") {
+            budget.release(retained);
+            return Err(err);
+        }
+        let res = if use_ans {
+            PreparedAns::write_header_multi(token_slices, num_contexts, ctx_map, uint_configs, bw)
+                .map(Self::Ans)
         } else {
-            Ok(Self::Huffman(PreparedHuffman::write_header_multi(
+            PreparedHuffman::write_header_multi(
                 token_slices,
                 num_contexts,
                 ctx_map,
                 uint_configs,
                 bw,
-            )?))
+            )
+            .map(Self::Huffman)
+        };
+        budget.release(scratch);
+        match res {
+            Ok(stream) => Ok((stream, retained)),
+            Err(err) => {
+                budget.release(retained);
+                Err(err)
+            }
         }
     }
 
-    fn write_tokens(&self, tokens: &[Token], bw: &mut BitWriter) -> Result<()> {
+    fn write_tokens(
+        &self,
+        tokens: &[Token],
+        bw: &mut BitWriter,
+        budget: &mut WorkingBudget,
+    ) -> Result<()> {
         match self {
             Self::Huffman(h) => h.write_tokens(tokens, bw),
-            Self::Ans(a) => a.write_tokens(tokens, bw),
+            Self::Ans(a) => {
+                let scratch = ans_chunks_scratch_bytes(tokens.len())?;
+                budget.charge(scratch, "ANS token chunks")?;
+                let res = a.write_tokens(tokens, bw);
+                budget.release(scratch);
+                res
+            }
         }
     }
 }
@@ -559,6 +755,32 @@ fn quantize_block_ac(
     (q_coeffs, nonzeros)
 }
 
+fn reserve_ac_block_tokens(
+    tokens: &mut Vec<Token>,
+    blocks_left: usize,
+    budget: &mut WorkingBudget,
+) -> Result<()> {
+    if tokens.capacity() - tokens.len() >= MAX_AC_TOKENS_PER_BLOCK {
+        return Ok(());
+    }
+    let max_needed = blocks_left
+        .checked_mul(MAX_AC_TOKENS_PER_BLOCK)
+        .ok_or(EncodeError::SizeOverflow)?;
+    let old_cap = tokens.capacity();
+    let step = old_cap.clamp(MAX_AC_TOKENS_PER_BLOCK, AC_GROW_STEP_TOKENS);
+    let target_cap = old_cap
+        .checked_add(step)
+        .ok_or(EncodeError::SizeOverflow)?
+        .min(
+            tokens
+                .len()
+                .checked_add(max_needed)
+                .ok_or(EncodeError::SizeOverflow)?,
+        );
+    let add = target_cap.saturating_sub(tokens.len());
+    budget.reserve_exact(tokens, add, "HF AC tokens")
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_hf_group_ac_tokens(
     group: usize,
@@ -571,6 +793,7 @@ fn encode_hf_group_ac_tokens(
     natural_order: &[usize; 64],
     global_scale: u32,
     distance: f32,
+    budget: &mut WorkingBudget,
 ) -> Result<Vec<Token>> {
     let ((ox, oy), (rw, rh)) = geom.block_group_rect(group);
     let (x_dm, b_dm) = qm_multipliers(DEFAULT_X_QM_SCALE, DEFAULT_B_QM_SCALE);
@@ -583,12 +806,18 @@ fn encode_hf_group_ac_tokens(
     let dead_zone = if distance < 0.8 { 0.50 } else { 0.58 };
     let mut nzeros_row = [[0u8; 32]; 3];
     let mut tokens = Vec::new();
-    let est = rw.saturating_mul(rh).saturating_mul(24);
-    try_reserve_exact(&mut tokens, est, "HF AC tokens")?;
+    let group_blocks = rw.checked_mul(rh).ok_or(EncodeError::SizeOverflow)?;
+    let est = group_blocks.saturating_mul(24);
+    budget.reserve_exact(&mut tokens, est, "HF AC tokens")?;
 
     for by in 0..rh {
         let gby = oy + by;
         for bx in 0..rw {
+            let blocks_left = (rh - by)
+                .checked_mul(rw)
+                .and_then(|n| n.checked_sub(bx))
+                .ok_or(EncodeError::SizeOverflow)?;
+            reserve_ac_block_tokens(&mut tokens, blocks_left, budget)?;
             let gbx = ox + bx;
             let b_idx = gby * geom.blocks_w + gbx;
             let rq = f32::from(raw_quant[b_idx].max(1));
@@ -727,8 +956,14 @@ pub fn encode_vardct_with_options(
     config: &EncodeConfig,
     options: VardctOptions,
 ) -> Result<Vec<u8>> {
+    if config.lossless {
+        return Err(EncodeError::InvalidConfig(
+            "VarDCT encoding is lossy; use encode_modular when lossless is true",
+        ));
+    }
     validate_image_input(pixels, width, height, format, config)?;
     check_vardct_working_budget(width, height, format, config.max_working_bytes)?;
+    let mut budget = WorkingBudget::new(config.max_working_bytes);
 
     let geom = GroupGeom::new(width, height);
     let num_blocks = geom
@@ -746,16 +981,18 @@ pub fn encode_vardct_with_options(
     let single = num_groups == 1;
 
     let alpha_quant = derive_alpha_quant(config, options);
-    let (xyb_planes, alpha_plane) = build_padded_xyb_and_alpha(
+    let (xyb_planes, mut alpha_plane) = build_padded_xyb_and_alpha(
         pixels,
         width,
         height,
         format,
-        geom.blocks_w,
-        geom.blocks_h,
+        &geom,
         alpha_quant,
+        &mut budget,
     )?;
-    let dct_blocks = forward_dct_all_blocks(&xyb_planes, geom.blocks_w, geom.blocks_h)?;
+    let dct_blocks =
+        forward_dct_all_blocks(&xyb_planes, geom.blocks_w, geom.blocks_h, &mut budget)?;
+    budget.charge(num_blocks, "raw_quant map")?;
     let raw_quant = compute_raw_quant_map(
         &xyb_planes[1],
         geom.blocks_w,
@@ -763,8 +1000,20 @@ pub fn encode_vardct_with_options(
         options.adaptive_quant,
     )?;
     // Release the padded XYB planes before allocating DC, metadata, and AC token buffers.
-    drop(xyb_planes);
+    let [x_plane, y_plane, b_plane] = xyb_planes;
+    budget.release_vec(x_plane);
+    budget.release_vec(y_plane);
+    budget.release_vec(b_plane);
+    budget.charge(num_blocks, "epf map")?;
     let epf_map = compute_epf_map(&raw_quant, options.use_epf)?;
+    let cmap_w = geom.blocks_w.div_ceil(8);
+    let cmap_len = cmap_w
+        .checked_mul(geom.blocks_h.div_ceil(8))
+        .ok_or(EncodeError::SizeOverflow)?;
+    budget.charge(
+        cmap_len.checked_mul(2).ok_or(EncodeError::SizeOverflow)?,
+        "cfL maps",
+    )?;
     let (cfl_x, cfl_b) =
         compute_cfl_maps(&dct_blocks, geom.blocks_w, geom.blocks_h, options.use_cfl)?;
     let (global_scale, quant_lf) =
@@ -776,6 +1025,7 @@ pub fn encode_vardct_with_options(
         global_scale,
         quant_lf,
         extra_precision,
+        &mut budget,
     )?;
     let dequant = library_dct8_dequant_matrix();
     let natural_order = natural_coeff_order_8x8();
@@ -783,6 +1033,7 @@ pub fn encode_vardct_with_options(
     // Collect Modular substream slices (alpha global, DC LF, HfMeta LF, alpha HF)
     // so one global tree + histogram header covers every Modular section without
     // materializing a concatenated token copy.
+    let has_alpha = alpha_plane.is_some();
     let mod_pred = Predictor::Gradient;
     let mut alpha_global_tokens = Vec::new();
     if single && let Some(alpha) = &alpha_plane {
@@ -793,24 +1044,24 @@ pub fn encode_vardct_with_options(
             (width, height),
             mod_pred,
             &mut alpha_global_tokens,
+            &mut budget,
         )?;
     }
 
     let mut lf_dc_tokens: Vec<Vec<Token>> = Vec::new();
     let mut lf_meta_tokens: Vec<Vec<Token>> = Vec::new();
     let mut lf_meta_counts: Vec<usize> = Vec::new();
-    try_reserve_exact(&mut lf_dc_tokens, num_lf_groups, "LF DC tokens")?;
-    try_reserve_exact(&mut lf_meta_tokens, num_lf_groups, "LF meta tokens")?;
-    try_reserve_exact(&mut lf_meta_counts, num_lf_groups, "LF meta counts")?;
-    let cmap_w = geom.blocks_w.div_ceil(8);
+    budget.reserve_exact(&mut lf_dc_tokens, num_lf_groups, "LF DC tokens")?;
+    budget.reserve_exact(&mut lf_meta_tokens, num_lf_groups, "LF meta tokens")?;
+    budget.reserve_exact(&mut lf_meta_counts, num_lf_groups, "LF meta counts")?;
     let mut x_corr_i32 = Vec::new();
-    try_reserve_exact(&mut x_corr_i32, cfl_x.len(), "ytox i32")?;
+    budget.reserve_exact(&mut x_corr_i32, cfl_x.len(), "ytox i32")?;
     x_corr_i32.extend(cfl_x.iter().map(|&v| i32::from(v)));
     let mut blue_corr_i32 = Vec::new();
-    try_reserve_exact(&mut blue_corr_i32, cfl_b.len(), "ytob i32")?;
+    budget.reserve_exact(&mut blue_corr_i32, cfl_b.len(), "ytob i32")?;
     blue_corr_i32.extend(cfl_b.iter().map(|&v| i32::from(v)));
     let mut epf_i32 = Vec::new();
-    try_reserve_exact(&mut epf_i32, epf_map.len(), "epf i32")?;
+    budget.reserve_exact(&mut epf_i32, epf_map.len(), "epf i32")?;
     epf_i32.extend(epf_map.iter().map(|&v| i32::from(v)));
 
     for g in 0..num_lf_groups {
@@ -825,6 +1076,7 @@ pub fn encode_vardct_with_options(
                 (rw, rh),
                 mod_pred,
                 &mut dc_toks,
+                &mut budget,
             )?;
         }
         lf_dc_tokens.push(dc_toks);
@@ -840,6 +1092,7 @@ pub fn encode_vardct_with_options(
             cr_size,
             mod_pred,
             &mut meta_toks,
+            &mut budget,
         )?;
         push_modular_rect(
             &blue_corr_i32,
@@ -848,16 +1101,27 @@ pub fn encode_vardct_with_options(
             cr_size,
             mod_pred,
             &mut meta_toks,
+            &mut budget,
         )?;
         // transform_and_quant channel: row 0 = transform_id 0 (DCT8x8), row 1 = raw_quant - 1.
-        let mut tq = try_vec_filled(count * 2, 0i32, "transform_and_quant")?;
+        let tq_len = count.checked_mul(2).ok_or(EncodeError::SizeOverflow)?;
+        let mut tq = budget.alloc_filled(tq_len, 0i32, "transform_and_quant")?;
         for ly in 0..rh {
             for lx in 0..rw {
                 let rq = raw_quant[(oy + ly) * geom.blocks_w + (ox + lx)].clamp(1, 255);
                 tq[count + ly * rw + lx] = i32::from(rq - 1);
             }
         }
-        push_modular_rect(&tq, count, (0, 0), (count, 2), mod_pred, &mut meta_toks)?;
+        push_modular_rect(
+            &tq,
+            count,
+            (0, 0),
+            (count, 2),
+            mod_pred,
+            &mut meta_toks,
+            &mut budget,
+        )?;
+        budget.release_vec(tq);
         push_modular_rect(
             &epf_i32,
             geom.blocks_w,
@@ -865,14 +1129,23 @@ pub fn encode_vardct_with_options(
             (rw, rh),
             mod_pred,
             &mut meta_toks,
+            &mut budget,
         )?;
         lf_meta_tokens.push(meta_toks);
         lf_meta_counts.push(count);
     }
+    let [dc_y, dc_x, dc_b] = dc_planes;
+    budget.release_vec(dc_y);
+    budget.release_vec(dc_x);
+    budget.release_vec(dc_b);
+    budget.release_vec(epf_map);
+    budget.release_vec(epf_i32);
+    budget.release_vec(x_corr_i32);
+    budget.release_vec(blue_corr_i32);
 
     let mut alpha_hf_tokens: Vec<Vec<Token>> = Vec::new();
     if !single && let Some(alpha) = &alpha_plane {
-        try_reserve_exact(&mut alpha_hf_tokens, num_groups, "alpha HF tokens")?;
+        budget.reserve_exact(&mut alpha_hf_tokens, num_groups, "alpha HF tokens")?;
         for g in 0..num_groups {
             let gx = g % geom.group_cols;
             let gy = g / geom.group_cols;
@@ -881,32 +1154,26 @@ pub fn encode_vardct_with_options(
             let rw = 256.min(width.saturating_sub(ox));
             let rh = 256.min(height.saturating_sub(oy));
             let mut toks = Vec::new();
-            push_modular_rect(alpha, width, (ox, oy), (rw, rh), mod_pred, &mut toks)?;
+            push_modular_rect(
+                alpha,
+                width,
+                (ox, oy),
+                (rw, rh),
+                mod_pred,
+                &mut toks,
+                &mut budget,
+            )?;
             alpha_hf_tokens.push(toks);
         }
     }
-
-    let mut mod_token_slices: Vec<&[Token]> = Vec::new();
-    let mod_slice_count = usize::from(!alpha_global_tokens.is_empty())
-        .saturating_add(lf_dc_tokens.len())
-        .saturating_add(lf_meta_tokens.len())
-        .saturating_add(alpha_hf_tokens.len());
-    try_reserve_exact(&mut mod_token_slices, mod_slice_count, "mod token slices")?;
-    if !alpha_global_tokens.is_empty() {
-        mod_token_slices.push(&alpha_global_tokens);
-    }
-    for (dc_toks, meta_toks) in lf_dc_tokens.iter().zip(lf_meta_tokens.iter()) {
-        mod_token_slices.push(dc_toks);
-        mod_token_slices.push(meta_toks);
-    }
-    for alpha_toks in &alpha_hf_tokens {
-        mod_token_slices.push(alpha_toks);
+    if let Some(alpha) = alpha_plane.take() {
+        budget.release_vec(alpha);
     }
 
     // Collect HF AC tokens per group so the single shared histogram covers every
     // group without duplicating the token vectors.
     let mut hf_ac_groups: Vec<Vec<Token>> = Vec::new();
-    try_reserve_exact(&mut hf_ac_groups, num_groups, "HF AC groups")?;
+    budget.reserve_exact(&mut hf_ac_groups, num_groups, "HF AC groups")?;
     for g in 0..num_groups {
         let toks = encode_hf_group_ac_tokens(
             g,
@@ -919,19 +1186,41 @@ pub fn encode_vardct_with_options(
             &natural_order,
             global_scale,
             config.distance,
+            &mut budget,
         )?;
         hf_ac_groups.push(toks);
     }
-    drop(dct_blocks);
+    budget.release_vec(dct_blocks);
+    budget.release_vec(raw_quant);
+    budget.release_vec(cfl_x);
+    budget.release_vec(cfl_b);
+
+    let mut mod_token_slices: Vec<&[Token]> = Vec::new();
+    let mod_slice_count = usize::from(!alpha_global_tokens.is_empty())
+        .saturating_add(lf_dc_tokens.len())
+        .saturating_add(lf_meta_tokens.len())
+        .saturating_add(alpha_hf_tokens.len());
+    budget.reserve_exact(&mut mod_token_slices, mod_slice_count, "mod token slices")?;
+    if !alpha_global_tokens.is_empty() {
+        mod_token_slices.push(&alpha_global_tokens);
+    }
+    for (dc_toks, meta_toks) in lf_dc_tokens.iter().zip(lf_meta_tokens.iter()) {
+        mod_token_slices.push(dc_toks);
+        mod_token_slices.push(meta_toks);
+    }
+    for alpha_toks in &alpha_hf_tokens {
+        mod_token_slices.push(alpha_toks);
+    }
+
     let mut ac_token_slices: Vec<&[Token]> = Vec::new();
-    try_reserve_exact(&mut ac_token_slices, hf_ac_groups.len(), "AC token slices")?;
+    budget.reserve_exact(&mut ac_token_slices, hf_ac_groups.len(), "AC token slices")?;
     for ac_toks in &hf_ac_groups {
         ac_token_slices.push(ac_toks);
     }
 
-    let ac_ctx_map = build_ac_context_map()?;
+    let ac_ctx_map = build_ac_context_map(&mut budget)?;
     let ac_uint_cfgs =
-        try_vec_filled(NUM_AC_CLUSTERS, HybridUintConfig::default(), "AC uint cfgs")?;
+        budget.alloc_filled(NUM_AC_CLUSTERS, HybridUintConfig::default(), "AC uint cfgs")?;
     let mod_uint_cfg = [HybridUintConfig::default()];
     let restoration = if options.use_epf {
         let epf_iters = if config.distance < 0.5 {
@@ -970,80 +1259,111 @@ pub fn encode_vardct_with_options(
         }
     };
 
-    let mut out = BitWriter::new(config.max_output_bytes);
+    let mut out = BitWriter::new(config.max_output_bytes.min(budget.remaining()));
     write_file_header(size, &meta, &mut out)?;
     fh.write(&meta, &mut out)?;
 
     if single {
-        let mut sec = BitWriter::new(config.max_output_bytes);
+        let mut sec = BitWriter::new(config.max_output_bytes.min(budget.remaining()));
         // LfGlobal
         sec.write_bool(true); // lf_quant_factors default
         write_lf_global_vardct(global_scale, quant_lf, &mut sec)?;
         sec.write_bool(true); // has_global_tree
         write_vardct_global_tree_structure(options.use_ans, mod_pred, &mut sec)?;
-        let mod_stream = PreparedStream::write_header_multi(
+        let (mod_stream, mod_table_bytes) = PreparedStream::write_header_multi(
             options.use_ans,
             &mod_token_slices,
             1,
             &[0],
             &mod_uint_cfg,
             &mut sec,
+            &mut budget,
         )?;
-        if alpha_plane.is_some() {
+        if has_alpha {
             local_mod_hdr.write(&mut sec)?;
-            mod_stream.write_tokens(&alpha_global_tokens, &mut sec)?;
+            mod_stream.write_tokens(&alpha_global_tokens, &mut sec, &mut budget)?;
         }
         // Lf(0): DC + HfMeta
         sec.write_bits(u64::from(extra_precision), 2);
         local_mod_hdr.write(&mut sec)?;
-        mod_stream.write_tokens(&lf_dc_tokens[0], &mut sec)?;
+        mod_stream.write_tokens(&lf_dc_tokens[0], &mut sec, &mut budget)?;
         let ((_, _), (rw, rh)) = geom.lf_rect(0);
         let cbits = count_bits_for(rw * rh);
         sec.write_bits((lf_meta_counts[0] - 1) as u64, cbits);
         local_mod_hdr.write(&mut sec)?;
-        mod_stream.write_tokens(&lf_meta_tokens[0], &mut sec)?;
+        mod_stream.write_tokens(&lf_meta_tokens[0], &mut sec, &mut budget)?;
+        budget.release_vec(mod_token_slices);
+        budget.release_vec(alpha_global_tokens);
+        budget.release_vec_of_vecs(lf_dc_tokens);
+        budget.release_vec_of_vecs(lf_meta_tokens);
+        budget.release_vec(lf_meta_counts);
+        drop(mod_stream);
+        budget.release(mod_table_bytes);
         // HfGlobal
         sec.write_bool(true); // dequant all_default
         // num_histograms = 1 -> 0 bits for single group
         sec.write_bits(2, 2); // used_orders = 0 (natural coeff order)
-        let ac_stream = PreparedStream::write_header_multi(
+        let (ac_stream, ac_table_bytes) = PreparedStream::write_header_multi(
             options.use_ans,
             &ac_token_slices,
             NUM_AC_CONTEXTS,
             &ac_ctx_map,
             &ac_uint_cfgs,
             &mut sec,
+            &mut budget,
         )?;
         // Hf(0)
-        ac_stream.write_tokens(&hf_ac_groups[0], &mut sec)?;
+        ac_stream.write_tokens(&hf_ac_groups[0], &mut sec, &mut budget)?;
+        budget.release_vec(ac_token_slices);
+        budget.release_vec_of_vecs(hf_ac_groups);
+        budget.release_vec(ac_ctx_map);
+        budget.release_vec(ac_uint_cfgs);
+        drop(ac_stream);
+        budget.release(ac_table_bytes);
         let sec_bytes = sec.into_bytes()?;
+        let sec_cap = WorkingBudget::cap_bytes(&sec_bytes)?;
+        budget.charge(sec_cap, "VarDCT section buffer")?;
+        let out_est = sec_bytes
+            .len()
+            .checked_add(512)
+            .ok_or(EncodeError::SizeOverflow)?;
+        budget.charge(out_est, "output bitstream")?;
         write_toc(&mut out, &[sec_bytes.len()])?;
         out.append_aligned_bytes(&sec_bytes);
-        return out.into_bytes();
+        budget.release_vec(sec_bytes);
+        let encoded = out.into_bytes()?;
+        budget.release(out_est);
+        return Ok(encoded);
     }
 
     // Multi-group VarDCT: sections = [LfGlobal, Lf(0..), HfGlobal, Hf(0..)].
-    let mut lf_global_bw = BitWriter::new(config.max_output_bytes);
+    let mut lf_global_bw = BitWriter::new(config.max_output_bytes.min(budget.remaining()));
     lf_global_bw.write_bool(true); // lf_quant_factors default
     write_lf_global_vardct(global_scale, quant_lf, &mut lf_global_bw)?;
     lf_global_bw.write_bool(true); // has_global_tree
     write_vardct_global_tree_structure(options.use_ans, mod_pred, &mut lf_global_bw)?;
-    let mod_stream = PreparedStream::write_header_multi(
+    let (mod_stream, mod_table_bytes) = PreparedStream::write_header_multi(
         options.use_ans,
         &mod_token_slices,
         1,
         &[0],
         &mod_uint_cfg,
         &mut lf_global_bw,
+        &mut budget,
     )?;
-    if alpha_plane.is_some() {
+    budget.release_vec(mod_token_slices);
+    if has_alpha {
         local_mod_hdr.write(&mut lf_global_bw)?;
     }
     let lf_global_bytes = lf_global_bw.into_bytes()?;
     let mut used = lf_global_bytes.len();
+    budget.charge(
+        WorkingBudget::cap_bytes(&lf_global_bytes)?,
+        "LfGlobal section",
+    )?;
 
     let mut sections = Vec::new();
-    try_reserve_exact(
+    budget.reserve_exact(
         &mut sections,
         2 + num_lf_groups + num_groups,
         "VarDCT sections",
@@ -1051,60 +1371,103 @@ pub fn encode_vardct_with_options(
     sections.push(lf_global_bytes);
 
     for g in 0..num_lf_groups {
-        let mut bw = BitWriter::new(config.max_output_bytes.saturating_sub(used));
+        let sec_cap = config
+            .max_output_bytes
+            .saturating_sub(used)
+            .min(budget.remaining());
+        let mut bw = BitWriter::new(sec_cap);
         bw.write_bits(u64::from(extra_precision), 2);
         local_mod_hdr.write(&mut bw)?;
-        mod_stream.write_tokens(&lf_dc_tokens[g], &mut bw)?;
+        mod_stream.write_tokens(&lf_dc_tokens[g], &mut bw, &mut budget)?;
         let ((_, _), (rw, rh)) = geom.lf_rect(g);
         let cbits = count_bits_for(rw * rh);
         bw.write_bits((lf_meta_counts[g] - 1) as u64, cbits);
         local_mod_hdr.write(&mut bw)?;
-        mod_stream.write_tokens(&lf_meta_tokens[g], &mut bw)?;
+        mod_stream.write_tokens(&lf_meta_tokens[g], &mut bw, &mut budget)?;
         let bytes = bw.into_bytes()?;
         used = used
             .checked_add(bytes.len())
             .ok_or(EncodeError::SizeOverflow)?;
+        budget.charge(WorkingBudget::cap_bytes(&bytes)?, "LF section")?;
         sections.push(bytes);
     }
+    budget.release_vec_of_vecs(lf_dc_tokens);
+    budget.release_vec_of_vecs(lf_meta_tokens);
+    budget.release_vec(lf_meta_counts);
 
-    let mut hf_global_bw = BitWriter::new(config.max_output_bytes.saturating_sub(used));
+    let hf_global_cap = config
+        .max_output_bytes
+        .saturating_sub(used)
+        .min(budget.remaining());
+    let mut hf_global_bw = BitWriter::new(hf_global_cap);
     hf_global_bw.write_bool(true); // dequant all_default
     let histo_bits = crate::entropy::ceil_log2(num_groups);
     hf_global_bw.write_bits(0, histo_bits); // num_histograms = 1
     hf_global_bw.write_bits(2, 2); // used_orders = 0 (natural coeff order)
-    let ac_stream = PreparedStream::write_header_multi(
+    let (ac_stream, ac_table_bytes) = PreparedStream::write_header_multi(
         options.use_ans,
         &ac_token_slices,
         NUM_AC_CONTEXTS,
         &ac_ctx_map,
         &ac_uint_cfgs,
         &mut hf_global_bw,
+        &mut budget,
     )?;
+    budget.release_vec(ac_token_slices);
+    budget.release_vec(ac_ctx_map);
+    budget.release_vec(ac_uint_cfgs);
     let hf_global_bytes = hf_global_bw.into_bytes()?;
     used = used
         .checked_add(hf_global_bytes.len())
         .ok_or(EncodeError::SizeOverflow)?;
+    budget.charge(
+        WorkingBudget::cap_bytes(&hf_global_bytes)?,
+        "HfGlobal section",
+    )?;
     sections.push(hf_global_bytes);
 
     for g in 0..num_groups {
-        let mut bw = BitWriter::new(config.max_output_bytes.saturating_sub(used));
+        let sec_cap = config
+            .max_output_bytes
+            .saturating_sub(used)
+            .min(budget.remaining());
+        let mut bw = BitWriter::new(sec_cap);
         // num_histograms == 1 -> 0 bits histogram_index
-        ac_stream.write_tokens(&hf_ac_groups[g], &mut bw)?;
-        if alpha_plane.is_some() {
+        ac_stream.write_tokens(&hf_ac_groups[g], &mut bw, &mut budget)?;
+        if has_alpha {
             local_mod_hdr.write(&mut bw)?;
-            mod_stream.write_tokens(&alpha_hf_tokens[g], &mut bw)?;
+            mod_stream.write_tokens(&alpha_hf_tokens[g], &mut bw, &mut budget)?;
         }
         let bytes = bw.into_bytes()?;
         used = used
             .checked_add(bytes.len())
             .ok_or(EncodeError::SizeOverflow)?;
+        budget.charge(WorkingBudget::cap_bytes(&bytes)?, "HF section")?;
         sections.push(bytes);
     }
+    budget.release_vec(alpha_global_tokens);
+    budget.release_vec_of_vecs(hf_ac_groups);
+    budget.release_vec_of_vecs(alpha_hf_tokens);
+    drop(ac_stream);
+    budget.release(ac_table_bytes);
+    drop(mod_stream);
+    budget.release(mod_table_bytes);
 
-    let sizes: Vec<usize> = sections.iter().map(Vec::len).collect();
+    let mut sizes = Vec::new();
+    budget.reserve_exact(&mut sizes, sections.len(), "VarDCT TOC sizes")?;
+    sizes.extend(sections.iter().map(Vec::len));
+    let out_est = used
+        .checked_add(512)
+        .and_then(|n| n.checked_add(sizes.len().checked_mul(4)?))
+        .ok_or(EncodeError::SizeOverflow)?;
+    budget.charge(out_est, "output bitstream")?;
     write_toc(&mut out, &sizes)?;
     for sec in sections {
         out.append_aligned_bytes(&sec);
+        budget.release_vec(sec);
     }
-    out.into_bytes()
+    budget.release_vec(sizes);
+    let encoded = out.into_bytes()?;
+    budget.release(out_est);
+    Ok(encoded)
 }

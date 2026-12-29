@@ -850,5 +850,86 @@ fn vardct_validates_budgets_and_bad_inputs() -> Result<(), Box<dyn Error>> {
         ),
         "tight max_output_bytes must fail",
     )?;
+
+    // Reject lossless=true before lossy encoding on both public entry points.
+    let rgba_127 = vec![127u8; 8 * 8 * 4];
+    let lossless_cfg = EncodeConfig {
+        lossless: true,
+        distance: 1.5,
+        ..EncodeConfig::default()
+    };
+    ensure(
+        matches!(
+            encode_vardct(&rgba_127, 8, 8, PixelFormat::Rgba8, &lossless_cfg),
+            Err(EncodeError::InvalidConfig(_))
+        ),
+        "encode_vardct must reject lossless=true",
+    )?;
+    ensure(
+        matches!(
+            encode_vardct_with_options(
+                &rgba_127,
+                8,
+                8,
+                PixelFormat::Rgba8,
+                &lossless_cfg,
+                VardctOptions::for_config(&lossless_cfg),
+            ),
+            Err(EncodeError::InvalidConfig(_))
+        ),
+        "encode_vardct_with_options must reject lossless=true",
+    )?;
+
+    // 8x8 RGB8 with 1536-byte cap fits only XYB (768) + DCT (768), leaving no room for maps/tokens.
+    let rgb_8 = vec![128u8; 8 * 8 * 3];
+    let exact_plane_cap = EncodeConfig {
+        max_working_bytes: 1536,
+        ..EncodeConfig::default()
+    };
+    ensure(
+        matches!(
+            encode_vardct(&rgb_8, 8, 8, PixelFormat::Rgb8, &exact_plane_cap),
+            Err(EncodeError::LimitExceeded(_))
+        ),
+        "cap leaving no room beyond XYB + DCT must fail",
+    )?;
+    Ok(())
+}
+
+#[test]
+fn vardct_high_frequency_noise_exercises_fallible_ac_growth() -> Result<(), Box<dyn Error>> {
+    let dir = TempDir::new("noise")?;
+    let (w, h) = (16, 16);
+    let mut src = Vec::with_capacity(w * h * 3);
+    let mut state = 0x9e37_79b9_u32;
+    for _ in 0..(w * h * 3) {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        src.push(u8::try_from(state & 0xff).unwrap_or(0));
+    }
+    let cfg = EncodeConfig {
+        distance: 0.1,
+        speed: Speed::Medium,
+        ..EncodeConfig::default()
+    };
+    // Disable Gaborish/EPF here because PR 3/4 does not apply inverse Gaborish
+    // pre-filtering; white noise would otherwise be blurred to ~16 dB regardless
+    // of AC coding accuracy.
+    let opts = VardctOptions {
+        use_epf: false,
+        ..VardctOptions::for_config(&cfg)
+    };
+    let _ = check_dual_oracle(
+        &dir,
+        "noise_16x16_d01",
+        &src,
+        w,
+        h,
+        PixelFormat::Rgb8,
+        &cfg,
+        opts,
+        33.0,
+    )?;
     Ok(())
 }
