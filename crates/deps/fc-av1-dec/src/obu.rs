@@ -963,11 +963,8 @@ pub(crate) fn parse_frame_header(
             let slot = usize::from(hdr.ref_frame_idx[i]);
             let hint = refs[slot].order_hint;
             hdr.order_hints[rf] = hint;
-            hdr.ref_frame_sign_bias[rf] = if seq.enable_order_hint {
-                get_relative_dist(hint, hdr.order_hint, seq) > 0
-            } else {
-                false
-            };
+            hdr.ref_frame_sign_bias[rf] =
+                seq.enable_order_hint && get_relative_dist(hint, hdr.order_hint, seq) > 0;
         }
     }
     hdr.disable_frame_end_update_cdf = if seq.reduced_still_picture_header || hdr.disable_cdf_update
@@ -1106,11 +1103,7 @@ fn parse_superres_params(
     seq: &SequenceHeader,
     hdr: &mut FrameHeader,
 ) -> Result<()> {
-    let use_superres = if seq.enable_superres {
-        br.read_bool()?
-    } else {
-        false
-    };
+    let use_superres = seq.enable_superres && br.read_bool()?;
     hdr.superres_denom = if use_superres {
         br.read_u32(3)? + SUPERRES_DENOM_MIN
     } else {
@@ -1293,11 +1286,7 @@ fn parse_quantization_params(
     hdr.base_q_idx = br.read_u8(8)?;
     hdr.delta_q_y_dc = read_delta_q(br)?;
     if seq.num_planes > 1 {
-        let diff_uv = if seq.separate_uv_delta_q {
-            br.read_bool()?
-        } else {
-            false
-        };
+        let diff_uv = seq.separate_uv_delta_q && br.read_bool()?;
         hdr.delta_q_u_dc = read_delta_q(br)?;
         hdr.delta_q_u_ac = read_delta_q(br)?;
         if diff_uv {
@@ -1330,11 +1319,7 @@ fn parse_segmentation_params(br: &mut BitReader<'_>, hdr: &mut FrameHeader) -> R
             hdr.segmentation_update_data = true;
         } else {
             hdr.segmentation_update_map = br.read_bool()?;
-            hdr.segmentation_temporal_update = if hdr.segmentation_update_map {
-                br.read_bool()?
-            } else {
-                false
-            };
+            hdr.segmentation_temporal_update = hdr.segmentation_update_map && br.read_bool()?;
             hdr.segmentation_update_data = br.read_bool()?;
         }
         if hdr.segmentation_update_data {
