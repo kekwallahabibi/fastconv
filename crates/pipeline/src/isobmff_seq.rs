@@ -1068,6 +1068,18 @@ fn primary_associations(iprp: &[u8], item_id: u32) -> Option<Vec<u16>> {
 /// (and `clap`) properties belong to it, so unrelated thumbnails cannot win.
 #[cfg(any(test, feature = "img-avif-dec", feature = "img-heic-dec"))]
 pub(crate) fn primary_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    primary_dimensions_inner(bytes, true)
+}
+
+/// Reads the primary image's uncropped *coded* dimensions from `ispe` (without
+/// applying `clap`), for sizing decoder pixel caps against the actual bitstream.
+#[cfg(any(test, feature = "img-avif-dec"))]
+pub(crate) fn primary_coded_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    primary_dimensions_inner(bytes, false)
+}
+
+#[cfg(any(test, feature = "img-avif-dec", feature = "img-heic-dec"))]
+fn primary_dimensions_inner(bytes: &[u8], apply_clap: bool) -> Option<(u32, u32)> {
     let meta = child_box(bytes, b"meta")?;
     let meta = meta.get(4..)?; // meta is a FullBox
     let (pitm_version, _, pitm) = parse_full_box(b"pitm", meta)?;
@@ -1093,13 +1105,15 @@ pub(crate) fn primary_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
             let width = u32::from_be_bytes(<[u8; 4]>::try_from(payload.get(4..8)?).ok()?);
             let height = u32::from_be_bytes(<[u8; 4]>::try_from(payload.get(8..12)?).ok()?);
             coded = Some((width, height));
-        } else if kind == *b"clap" {
+        } else if apply_clap && kind == *b"clap" {
             crops.push(payload);
         }
     }
     let mut size = coded?;
-    for crop in crops {
-        size = clap_dimensions(size, crop)?;
+    if apply_clap {
+        for crop in crops {
+            size = clap_dimensions(size, crop)?;
+        }
     }
     (size.0 > 0 && size.1 > 0).then_some(size)
 }
@@ -1676,6 +1690,28 @@ mod tests {
             primary_dimensions(&full_box(b"meta", 0, 0, &meta_body)),
             Some((1600, 1200))
         );
+    }
+
+    #[test]
+    fn primary_coded_dimensions_ignores_clap_crop() {
+        let mut props = Vec::new();
+        props.extend_from_slice(&ispe_box(512, 512));
+        props.extend_from_slice(&clap_box(512, 512, 128, 128).unwrap_or_default());
+        let ipco = box_bytes(b"ipco", &props);
+        let mut associations = Vec::new();
+        push_u32(&mut associations, 1);
+        push_u16(&mut associations, 1);
+        associations.push(2);
+        associations.push(0x80 | 1);
+        associations.push(0x80 | 2);
+        let ipma = full_box(b"ipma", 0, 0, &associations);
+        let iprp = box_bytes(b"iprp", &[ipco, ipma].concat());
+        let mut meta_body = Vec::new();
+        meta_body.extend_from_slice(&full_box(b"pitm", 0, 0, &1_u16.to_be_bytes()));
+        meta_body.extend_from_slice(&iprp);
+        let meta = full_box(b"meta", 0, 0, &meta_body);
+        assert_eq!(primary_dimensions(&meta), Some((128, 128)));
+        assert_eq!(primary_coded_dimensions(&meta), Some((512, 512)));
     }
 
     #[test]

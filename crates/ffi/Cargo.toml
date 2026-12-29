@@ -112,7 +112,7 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-webp]
 opt-level = 3
-[profile.release-mobile.package.rav1d-safe]
+[profile.release-mobile.package.fc-av1-dec]
 opt-level = 3
 [profile.release-mobile.package.fc-av1-enc]
 opt-level = 3

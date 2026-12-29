@@ -985,6 +985,7 @@ dependencies = [
  "fc-aac",
  "fc-alac",
  "fc-audio-demux",
+ "fc-av1-dec",
  "fc-av1-enc",
  "fc-avif-mux",
  "fc-avif-parse",
@@ -1011,7 +1012,6 @@ dependencies = [
  "fc-yuv",
  "heifer",
  "nvidia-video-codec-sdk",
- "rav1d-safe 0.6.0",
  "rusty_h265",
  "zenavif",
 ]
@@ -1059,6 +1059,10 @@ dependencies = [
  "fc-ogg",
  "fc-vorbis",
 ]
+
+[[package]]
+name = "fc-av1-dec"
+version = "0.1.0"
 
 [[package]]
 name = "fc-av1-enc"
@@ -3092,32 +3096,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rav1d-safe"
-version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "551b803ca7c71642c849af7078df4c46295e3fddfc52d3c06642a316dac44c0f"
-dependencies = [
- "aligned",
- "archmage",
- "assert_matches",
- "atomig",
- "bitflags 2.13.2",
- "cc",
- "cfg-if",
- "enough",
- "nasm-rs",
- "parking_lot",
- "paste",
- "rav1d-disjoint-mut",
- "raw-cpuid",
- "safe_unaligned_simd",
- "strum",
- "to_method",
- "whereat",
- "zerocopy",
-]
-
-[[package]]
 name = "raw-cpuid"
 version = "11.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5117,7 +5095,7 @@ dependencies = [
  "linear-srgb",
  "log",
  "magetypes",
- "rav1d-safe 0.5.7",
+ "rav1d-safe",
  "rgb",
  "safe_unaligned_simd",
  "thiserror 2.0.21",
