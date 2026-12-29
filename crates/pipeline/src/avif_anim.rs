@@ -749,7 +749,9 @@ where
     pixel_buf.resize(needed, 0);
     let (coded_w, coded_h) = primary_coded_dimensions(&bytes).unwrap_or((width, height));
     let mut scratch = PlaneScratch::default();
-    let total_cap = frame_memory_limit.min(ANIM_MEMORY_LIMIT);
+    // Keep packed-frame admission (`frame_memory_limit`, e.g. 128 MiB in frame
+    // extraction) separate from the aggregate AVIF working-set cap.
+    let total_cap = ANIM_MEMORY_LIMIT;
     let scratch_stride = (width as usize)
         .checked_mul(out_channels)
         .ok_or_else(|| decode_error(path, "AVIF stride overflow"))?

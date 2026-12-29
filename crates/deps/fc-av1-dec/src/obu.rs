@@ -1887,7 +1887,7 @@ fn set_frame_refs(
         let mut best: Option<(usize, i32)> = None;
         for (i, &u) in used.iter().enumerate() {
             let h = shifted_hints[i];
-            if !u && h <= cur && best.is_none_or(|(_, bh)| h >= bh) {
+            if !u && h < cur && best.is_none_or(|(_, bh)| h >= bh) {
                 best = Some((i, h));
             }
         }
@@ -2137,6 +2137,20 @@ mod tests {
         });
         set_frame_refs(&seq, &past_refs, 10, 0, 1, &mut out)?;
         assert_eq!(out[6], 6); // ALTREF = latest remaining forward (hint 3, slot 6)
+
+        // Equal-order references must be excluded from find_latest_forward (AV1 §7.8: hint < cur).
+        let wrap_seq = SequenceHeader {
+            order_hint_bits: 2,
+            ..seq
+        };
+        let wrap_hints = [3_u32, 2, 0, 0, 0, 0, 0, 0];
+        let wrap_refs: [RefSlot; NUM_REF_FRAMES] = std::array::from_fn(|i| RefSlot {
+            order_hint: wrap_hints[i],
+            ..RefSlot::default()
+        });
+        set_frame_refs(&wrap_seq, &wrap_refs, 0, 0, 1, &mut out)?;
+        assert_eq!(out[1], 1); // LAST2 falls back to earliest_any (slot 1, hint 2 -> -2)
+        assert_eq!(out[2], 1); // LAST3 falls back to earliest_any (slot 1, hint 2 -> -2)
         Ok(())
     }
 }
