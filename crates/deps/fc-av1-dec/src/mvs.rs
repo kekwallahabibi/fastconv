@@ -58,6 +58,12 @@ impl MotionField {
         Ok(Self { w8, h8, data })
     }
 
+    pub(crate) fn estimate_bytes(w8: usize, h8: usize) -> Option<u64> {
+        let len = NUM_REF_FRAMES.checked_mul(h8)?.checked_mul(w8)?;
+        let bytes = len.checked_mul(std::mem::size_of::<MotionVector>())?;
+        u64::try_from(bytes).ok()
+    }
+
     pub(crate) fn allocated_bytes(&self) -> u64 {
         u64::try_from(
             self.data

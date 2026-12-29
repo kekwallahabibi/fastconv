@@ -204,6 +204,28 @@ impl CoreDecoder {
         u64::try_from(cap).unwrap_or(u64::MAX)
     }
 
+    fn grain_working_bytes(w: usize, h: usize, sub_x: u8, sub_y: u8, mono: bool) -> u64 {
+        let w_uv = if mono {
+            0
+        } else {
+            w.div_ceil(1_usize << sub_x)
+        };
+        let h_uv = if mono {
+            0
+        } else {
+            h.div_ceil(1_usize << sub_y)
+        };
+        let y_stripe = w.saturating_add(36).saturating_mul(34);
+        let uv_stripe = w_uv.saturating_add(36).saturating_mul(34_usize >> sub_y);
+        let y_img = w.saturating_mul(h);
+        let uv_img = if mono { 0 } else { w_uv.saturating_mul(h_uv) };
+        let total_i32 = y_img
+            .saturating_add(uv_img.saturating_mul(2))
+            .saturating_add(y_stripe.saturating_mul(2))
+            .saturating_add(uv_stripe.saturating_mul(4));
+        u64::try_from(total_i32.saturating_mul(std::mem::size_of::<i32>())).unwrap_or(u64::MAX)
+    }
+
     fn check_budget(&self, extra_bytes: u64) -> Result<()> {
         let live = self.retained_bytes();
         let projected = live
@@ -331,7 +353,7 @@ impl CoreDecoder {
                     } else {
                         frame_arc.plane_dims(1)
                     };
-                    let grain_bytes = u64::try_from(yw)
+                    let tmp_u16_bytes = u64::try_from(yw)
                         .unwrap_or(u64::MAX)
                         .saturating_mul(u64::try_from(yh).unwrap_or(u64::MAX))
                         .saturating_add(
@@ -340,8 +362,18 @@ impl CoreDecoder {
                                 .saturating_mul(u64::try_from(uvh).unwrap_or(u64::MAX))
                                 .saturating_mul(2),
                         )
-                        .saturating_mul(4);
-                    let grain_extra = frame_arc.allocated_bytes().saturating_add(grain_bytes);
+                        .saturating_mul(u64::try_from(std::mem::size_of::<u16>()).unwrap_or(2));
+                    let grain_bytes = Self::grain_working_bytes(
+                        yw,
+                        yh,
+                        slot.subsampling_x,
+                        slot.subsampling_y,
+                        slot.mono_chrome,
+                    );
+                    let grain_extra = frame_arc
+                        .allocated_bytes()
+                        .saturating_add(tmp_u16_bytes)
+                        .saturating_add(grain_bytes);
                     self.check_budget(grain_extra)?;
                     let mut frame = frame_arc.try_clone()?;
                     let dw = frame.width as usize;
@@ -429,7 +461,50 @@ impl CoreDecoder {
                     )?)
                 })
                 .ok_or_else(|| Error::limit("working buffer bytes overflow"))?;
-        self.check_budget(u64::try_from(working_bytes).unwrap_or(u64::MAX))?;
+        let mut lr_cols = [0_usize; 3];
+        let mut lr_rows = [0_usize; 3];
+        let mut lr_lens = [0_usize; 3];
+        let mut lr_bytes = 0_u64;
+        if hdr.uses_lr {
+            for plane in 0..seq.num_planes {
+                if hdr.frame_restoration_type[plane] == RESTORE_NONE {
+                    continue;
+                }
+                let sx = if plane == 0 { 0 } else { seq.subsampling_x };
+                let sy = if plane == 0 { 0 } else { seq.subsampling_y };
+                let pw = (hdr.upscaled_width as usize).div_ceil(1 << sx);
+                let ph = (hdr.frame_height as usize).div_ceil(1 << sy);
+                let usz = hdr.loop_restoration_size[plane].max(1);
+                let uc = ((pw + (usz >> 1)) / usz).max(1);
+                let ur = ((ph + (usz >> 1)) / usz).max(1);
+                lr_cols[plane] = uc;
+                lr_rows[plane] = ur;
+                let lr_len = uc
+                    .checked_mul(ur)
+                    .ok_or_else(|| Error::limit("loop restoration grid overflow"))?;
+                lr_lens[plane] = lr_len;
+                let b = lr_len
+                    .checked_mul(std::mem::size_of::<RestorationUnit>())
+                    .ok_or_else(|| Error::limit("loop restoration bytes overflow"))?;
+                lr_bytes = lr_bytes.saturating_add(u64::try_from(b).unwrap_or(u64::MAX));
+            }
+        }
+        let total_tiles = hdr.tile_cols * hdr.tile_rows;
+        let mfmv_bytes = if !hdr.is_intra() && hdr.use_ref_frame_mvs {
+            MotionField::estimate_bytes(hdr.mi_cols >> 1, hdr.mi_rows >> 1)
+                .ok_or_else(|| Error::limit("motion field buffer overflow"))?
+        } else {
+            0
+        };
+        let cdfs_bytes = u64::try_from(std::mem::size_of::<TileCdfs>()).unwrap_or(0);
+        let seen_bytes = u64::try_from(total_tiles).unwrap_or(u64::MAX);
+        let total_working_bytes = u64::try_from(working_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(lr_bytes)
+            .saturating_add(mfmv_bytes)
+            .saturating_add(cdfs_bytes)
+            .saturating_add(seen_bytes);
+        self.check_budget(total_working_bytes)?;
         let mut y = Vec::new();
         y.try_reserve_exact(y_len).map_err(|_| Error::OutOfMemory)?;
         y.resize(y_len, 0);
@@ -460,35 +535,18 @@ impl CoreDecoder {
         }
 
         // Loop restoration unit grid
-        let mut lr_cols = [0_usize; 3];
-        let mut lr_rows = [0_usize; 3];
         let mut lr_units = [Vec::new(), Vec::new(), Vec::new()];
-        if hdr.uses_lr {
-            for plane in 0..seq.num_planes {
-                if hdr.frame_restoration_type[plane] == RESTORE_NONE {
-                    continue;
-                }
-                let sx = if plane == 0 { 0 } else { seq.subsampling_x };
-                let sy = if plane == 0 { 0 } else { seq.subsampling_y };
-                let pw = (hdr.upscaled_width as usize).div_ceil(1 << sx);
-                let ph = (hdr.frame_height as usize).div_ceil(1 << sy);
-                let usz = hdr.loop_restoration_size[plane].max(1);
-                let uc = ((pw + (usz >> 1)) / usz).max(1);
-                let ur = ((ph + (usz >> 1)) / usz).max(1);
-                lr_cols[plane] = uc;
-                lr_rows[plane] = ur;
-                let lr_len = uc
-                    .checked_mul(ur)
-                    .ok_or_else(|| Error::limit("loop restoration grid overflow"))?;
-                let mut vec = Vec::new();
-                vec.try_reserve_exact(lr_len)
-                    .map_err(|_| Error::OutOfMemory)?;
-                vec.resize(lr_len, RestorationUnit::default());
-                lr_units[plane] = vec;
+        for (plane, &lr_len) in lr_lens.iter().enumerate() {
+            if lr_len == 0 {
+                continue;
             }
+            let mut vec = Vec::new();
+            vec.try_reserve_exact(lr_len)
+                .map_err(|_| Error::OutOfMemory)?;
+            vec.resize(lr_len, RestorationUnit::default());
+            lr_units[plane] = vec;
         }
 
-        let total_tiles = hdr.tile_cols * hdr.tile_rows;
         let mut seen = Vec::new();
         seen.try_reserve_exact(total_tiles)
             .map_err(|_| Error::OutOfMemory)?;
@@ -912,9 +970,13 @@ impl CoreDecoder {
         // 5. Film grain (applied only on displayed output, never ref frames!)
         if hdr.show_frame {
             if hdr.film_grain.apply_grain {
-                let grain_bytes = disp_y
-                    .saturating_add(disp_uv.saturating_mul(2))
-                    .saturating_mul(4);
+                let grain_bytes = Self::grain_working_bytes(
+                    display_w as usize,
+                    display_h as usize,
+                    seq.subsampling_x,
+                    seq.subsampling_y,
+                    seq.mono_chrome,
+                );
                 self.check_budget(
                     Self::planes_capacity_bytes(&planes)
                         .saturating_add(ref_frame_arc.allocated_bytes())
@@ -991,6 +1053,20 @@ mod tests {
         assert!(dec.retained_bytes() >= one_bytes + 64);
         dec.clear_pending();
         assert_eq!(dec.retained_bytes(), one_bytes);
+
+        // MotionField pre-allocation estimate must match actual allocated heap bytes.
+        let mf_est = MotionField::estimate_bytes(16, 16);
+        let mf = MotionField::try_new(16, 16)?;
+        assert_eq!(mf_est, Some(mf.allocated_bytes()));
+        assert!(mf.allocated_bytes() > 0);
+
+        // Film grain scratch estimate must cover noise_img AND both stripe buffer triples.
+        let img_only_i32 = 64 * 64 + 2 * (32 * 32);
+        let stripe_i32 = 2 * (64 + 36) * 34 + 4 * (32 + 36) * 17;
+        assert_eq!(
+            CoreDecoder::grain_working_bytes(64, 64, 1, 1, false),
+            u64::try_from((img_only_i32 + stripe_i32) * std::mem::size_of::<i32>()).unwrap_or(0)
+        );
         Ok(())
     }
 }
