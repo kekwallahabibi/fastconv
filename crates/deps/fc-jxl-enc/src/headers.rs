@@ -370,6 +370,19 @@ impl ImageMetadata {
         }
     }
 
+    /// Returns metadata configured for an animated image sequence.
+    #[must_use]
+    pub fn animated(
+        gray: bool,
+        has_alpha: bool,
+        xyb_encoded: bool,
+        animation: AnimationHeader,
+    ) -> Self {
+        let mut meta = Self::still(gray, has_alpha, xyb_encoded);
+        meta.animation = Some(animation);
+        meta
+    }
+
     fn is_all_default(&self) -> bool {
         self.orientation == 1
             && self.animation.is_none()

@@ -1049,23 +1049,16 @@ fn targets_all_empty(targets: &[SubstreamTarget]) -> bool {
     clippy::too_many_arguments,
     reason = "single linear assembly pass guarantees TOC section sizes match coded bytes exactly"
 )]
-fn assemble_modular_stream(
-    width: usize,
-    height: usize,
-    format: PixelFormat,
+fn assemble_modular_bytes(
+    size: SizeHeader,
+    meta: &ImageMetadata,
+    fh: &FrameHeader,
     config: &EncodeConfig,
     frame: &PreparedFrame,
     tree: &MaTree,
     use_ans: bool,
+    include_file_header: bool,
 ) -> Result<Vec<u8>> {
-    let size = SizeHeader {
-        width: u32::try_from(width)
-            .map_err(|_| EncodeError::InvalidDimensions { width, height })?,
-        height: u32::try_from(height)
-            .map_err(|_| EncodeError::InvalidDimensions { width, height })?,
-    };
-    let meta = ImageMetadata::still(format.is_gray(), format.has_alpha(), false);
-    let fh = FrameHeader::modular_still();
     let group_dim = fh.group_dim();
     let lf_group_dim = group_dim * 8;
     let (group_cols, group_rows) = fh.size_groups(size);
@@ -1183,8 +1176,10 @@ fn assemble_modular_stream(
     let sec0_bytes = sec0.into_bytes()?;
 
     let mut out = BitWriter::new(config.max_output_bytes);
-    write_file_header(size, &meta, &mut out)?;
-    fh.write(&meta, &mut out)?;
+    if include_file_header {
+        write_file_header(size, meta, &mut out)?;
+    }
+    fh.write(meta, &mut out)?;
 
     if num_groups == 1 {
         write_toc(&mut out, &[sec0_bytes.len()])?;
@@ -1336,20 +1331,22 @@ pub fn encode_modular(
     )
 }
 
-/// Encodes `pixels` as a Modular JPEG XL codestream with explicit transform and
-/// entropy-coding overrides.
-///
-/// # Errors
-/// Returns [`EncodeError`] on invalid input, violated budgets, or encoder failure.
-pub fn encode_modular_with_options(
+#[allow(
+    clippy::too_many_arguments,
+    reason = "frame assembly passes size, metadata, timing, config and options explicitly"
+)]
+fn encode_modular_core(
     pixels: &[u8],
     width: usize,
     height: usize,
     format: PixelFormat,
     config: &EncodeConfig,
     options: ModularOptions,
+    size: SizeHeader,
+    meta: &ImageMetadata,
+    fh: &FrameHeader,
+    include_file_header: bool,
 ) -> Result<Vec<u8>> {
-    validate_image_input(pixels, width, height, format, config)?;
     check_working_budget(width, height, format, config.max_working_bytes)?;
     let quant_color = derive_quant_step(config, options)?;
     let wp_header = WeightedHeader::default();
@@ -1387,7 +1384,16 @@ pub fn encode_modular_with_options(
         })?;
         let tree = build_ma_tree(&frame, format, config, options, quant_color, wp_header)?;
         for &use_ans in entropy_candidates {
-            match assemble_modular_stream(width, height, format, config, &frame, &tree, use_ans) {
+            match assemble_modular_bytes(
+                size,
+                meta,
+                fh,
+                config,
+                &frame,
+                &tree,
+                use_ans,
+                include_file_header,
+            ) {
                 Ok(encoded) => {
                     if best.as_ref().is_none_or(|prev| encoded.len() < prev.len()) {
                         best = Some(encoded);
@@ -1410,4 +1416,69 @@ pub fn encode_modular_with_options(
         None => Err(first_limit_error
             .unwrap_or(EncodeError::InvalidConfig("no modular encoding candidate"))),
     }
+}
+
+/// Encodes one Modular animation frame (`FrameHeader` + TOC + sections)
+/// without emitting a codestream file header.
+///
+/// The caller must have already validated `pixels`, `width`, `height`,
+/// `format`, and `config`, and deducted any live output buffer capacity from
+/// `config.max_working_bytes` / `config.max_output_bytes`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal frame helper passes validated header, geometry and timing explicitly"
+)]
+pub(crate) fn encode_modular_frame_bytes(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    format: PixelFormat,
+    config: &EncodeConfig,
+    size: SizeHeader,
+    meta: &ImageMetadata,
+    duration: u32,
+    is_last: bool,
+) -> Result<Vec<u8>> {
+    let mut fh = FrameHeader::modular_still();
+    fh.duration = duration;
+    fh.is_last = is_last;
+    encode_modular_core(
+        pixels,
+        width,
+        height,
+        format,
+        config,
+        ModularOptions::default(),
+        size,
+        meta,
+        &fh,
+        false,
+    )
+}
+
+/// Encodes `pixels` as a Modular JPEG XL codestream with explicit transform and
+/// entropy-coding overrides.
+///
+/// # Errors
+/// Returns [`EncodeError`] on invalid input, violated budgets, or encoder failure.
+pub fn encode_modular_with_options(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    format: PixelFormat,
+    config: &EncodeConfig,
+    options: ModularOptions,
+) -> Result<Vec<u8>> {
+    validate_image_input(pixels, width, height, format, config)?;
+    let size = SizeHeader {
+        width: u32::try_from(width)
+            .map_err(|_| EncodeError::InvalidDimensions { width, height })?,
+        height: u32::try_from(height)
+            .map_err(|_| EncodeError::InvalidDimensions { width, height })?,
+    };
+    let meta = ImageMetadata::still(format.is_gray(), format.has_alpha(), false);
+    let fh = FrameHeader::modular_still();
+    encode_modular_core(
+        pixels, width, height, format, config, options, size, &meta, &fh, true,
+    )
 }

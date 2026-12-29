@@ -21,6 +21,13 @@ use fc_jxl_dec::api::{
     Event as JxlEvent, JxlColorType, JxlDataFormat, JxlDecoder, JxlDecoderOptions, JxlOutputBuffer,
     JxlPixelFormat,
 };
+#[cfg(feature = "img-jxl")]
+use fc_jxl_enc::{
+    AnimationFrame as JxlEncoderFrame, AnimationParams as JxlAnimationParams,
+    EncodeConfig as JxlEncodeConfig, PixelFormat as JxlEncPixelFormat, Speed as JxlSpeed,
+    api::DEFAULT_MAX_WORKING_BYTES as JXL_MAX_WORKING_BYTES,
+    distance_from_quality as jxl_distance_from_quality, encode_animation as jxl_encode_animation,
+};
 use fc_png::{
     BitDepth as PngBitDepth, BlendOp as PngBlendOp, ColorType as PngColorType,
     Compression as PngCompression, DecodeOptions as PngDecodeOptions, Decoder as PngDecoder,
@@ -30,12 +37,6 @@ use fc_png::{
 use fc_yuv::{
     BufferStoreMut, YuvBiPlanarImage, YuvBiPlanarImageMut, YuvConversionMode, YuvPlanarImageMut,
     YuvRange as SimdYuvRange, YuvStandardMatrix,
-};
-#[cfg(feature = "img-jxl")]
-use jxl_encoder::{
-    AnimationFrame as JxlEncoderFrame, AnimationParams as JxlAnimationParams,
-    LosslessConfig as JxlLosslessConfig, LossyConfig as JxlLossyConfig,
-    PixelLayout as JxlPixelLayout,
 };
 
 use crate::PipelineError;
@@ -3429,27 +3430,8 @@ fn spawn_animation_workers<'scope>(
     Ok(handles)
 }
 
-/// Butteraugli distance used for lossy animated JXL, matching the curve the
-/// still-image path uses via `fc_jxl_enc::distance_from_quality` in `cpu.rs`.
-/// Quality 100 is never passed here: the caller selects `JxlLosslessConfig`.
-#[cfg(feature = "img-jxl")]
-fn jxl_animation_distance(quality: u8) -> f32 {
-    let q = f32::from(quality).clamp(0.0, 100.0);
-    let distance = if q >= 99.0 {
-        // Reserve the last quality point for the practical VarDCT ceiling.
-        0.05 * 2.0_f32.powf(100.0 - q)
-    } else if q >= 90.0 {
-        10.0_f32.powf((99.0 - q) / 9.0 - 1.0)
-    } else if q >= 30.0 {
-        0.1 + (100.0 - q) * 0.09
-    } else {
-        6.24 + 2.5_f32.powf((30.0 - q) / 5.0) / 6.25
-    };
-    distance.min(25.0)
-}
-
-/// Encodes an animated JPEG XL stream. Unlike GIF/WebP/APNG, `jxl-encoder`
-/// takes the whole animation at once, so frames are accumulated under an
+/// Encodes an animated JPEG XL stream. Unlike GIF/WebP/APNG, `fc-jxl-enc`
+/// takes the whole animation slice at once, so frames are accumulated under an
 /// explicit byte budget before the single encode call. The caller owns the
 /// staging file and commits it only after this function returns successfully.
 // Collection, budget accounting and the lossy/lossless encode setup stay in
@@ -3493,6 +3475,12 @@ where
             // buffered; the caller's StagingTarget drops the temp file.
             if observer.is_cancelled() {
                 return Err(PipelineError::Cancelled);
+            }
+            if frames.len() >= MAX_ANIM_FRAMES {
+                return Err(encode_error(
+                    path,
+                    "JXL animation exceeds the 1,000,000-frame limit",
+                ));
             }
             let dims = (info.width, info.height, info.channels);
             match dimensions {
@@ -3540,8 +3528,12 @@ where
                     "JXL animation exceeds the decoded-frame memory budget",
                 ));
             }
+            let mut copy = Vec::new();
+            copy.try_reserve_exact(expected_len)
+                .map_err(|_| encode_error(path, "JXL animation frame allocation failed"))?;
+            copy.extend_from_slice(pixels);
             used = next;
-            frames.push(pixels.to_vec());
+            frames.push(copy);
             durations.push(jxl_duration_ticks(info.duration_us));
             Ok(())
         };
@@ -3550,9 +3542,9 @@ where
     let (width, height, channels) =
         dimensions.ok_or_else(|| encode_error(path, "JXL animation source produced no frames"))?;
     let layout = if channels == 4 {
-        JxlPixelLayout::Rgba8
+        JxlEncPixelFormat::Rgba8
     } else {
-        JxlPixelLayout::Rgb8
+        JxlEncPixelFormat::Rgb8
     };
     let num_loops = match loop_count {
         AnimationLoop::Infinite => 0,
@@ -3579,20 +3571,27 @@ where
         1,
         animation_worker_limit_for_frame(resource_budget, width, height),
     );
-    let encoded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if quality.get() == 100 {
-            JxlLosslessConfig::new()
-                .with_effort(5)
-                .with_threads(threads)
-                .encode_animation(width, height, layout, &animation, &pending)
+    let lossless = quality.get() == 100;
+    let config = JxlEncodeConfig {
+        distance: if lossless {
+            0.0
         } else {
-            JxlLossyConfig::new(jxl_animation_distance(quality.get()))
-                .with_effort(5)
-                .with_threads(threads)
-                .encode_animation(width, height, layout, &animation, &pending)
-        }
-    }))
-    .map_err(|_| encode_error(path, "JXL animation encoder panicked"))?
+            jxl_distance_from_quality(f32::from(quality.get()))
+        },
+        lossless,
+        speed: JxlSpeed::Medium,
+        num_threads: threads,
+        max_working_bytes: JXL_MAX_WORKING_BYTES.min(resource_budget.max_scratch_bytes_usize()),
+        ..JxlEncodeConfig::default()
+    };
+    let encoded = jxl_encode_animation(
+        &pending,
+        width as usize,
+        height as usize,
+        layout,
+        &animation,
+        &config,
+    )
     .map_err(|err| encode_error(path, format!("JXL animation encoding failed: {err}")))?;
     if encoded.is_empty() {
         return Err(encode_error(path, "JXL encoder produced no output"));
@@ -6293,11 +6292,7 @@ mod tests {
         decode_jxl_frames_streaming_pixels(&path, |info, pixels| {
             assert_eq!(info.channels, 4);
             assert_eq!(pixels.len(), 4 * 4 * 4);
-            assert!(
-                (i32::from(pixels[3]) - 77).abs() <= 2,
-                "alpha: {}",
-                pixels[3]
-            );
+            assert_eq!(pixels[3], 77, "lossless alpha must roundtrip exactly");
             seen += 1;
             Ok(())
         })?;

@@ -42,17 +42,17 @@ const HUFFMAN_BUILD_SCRATCH_PER_CLUSTER: usize =
 
 /// Live working-memory accountant enforcing `EncodeConfig::max_working_bytes`
 /// across coexisting planes, maps, token buffers, entropy tables, and sections.
-struct WorkingBudget {
+pub(crate) struct WorkingBudget {
     limit: usize,
     used: usize,
 }
 
 impl WorkingBudget {
-    const fn new(limit: usize) -> Self {
+    pub(crate) const fn new(limit: usize) -> Self {
         Self { limit, used: 0 }
     }
 
-    const fn remaining(&self) -> usize {
+    pub(crate) const fn remaining(&self) -> usize {
         self.limit.saturating_sub(self.used)
     }
 
@@ -68,7 +68,7 @@ impl WorkingBudget {
         Ok(())
     }
 
-    const fn release(&mut self, bytes: usize) {
+    pub(crate) const fn release(&mut self, bytes: usize) {
         self.used = self.used.saturating_sub(bytes);
     }
 
@@ -151,7 +151,12 @@ impl WorkingBudget {
         self.release(bytes);
     }
 
-    fn sync_bw(&mut self, bw: &BitWriter, charged: &mut usize, label: &'static str) -> Result<()> {
+    pub(crate) fn sync_bw(
+        &mut self,
+        bw: &BitWriter,
+        charged: &mut usize,
+        label: &'static str,
+    ) -> Result<()> {
         let cap = bw.capacity();
         if cap > *charged {
             self.charge(cap - *charged, label)?;
@@ -167,7 +172,7 @@ impl WorkingBudget {
         bw.set_max_bytes(out_limit.min(charged.saturating_add(self.remaining())));
     }
 
-    fn finalize_bw(
+    pub(crate) fn finalize_bw(
         &mut self,
         bw: BitWriter,
         charged: usize,
@@ -259,7 +264,7 @@ impl VardctOptions {
     }
 }
 
-fn check_vardct_working_budget(
+pub(crate) fn check_vardct_working_budget(
     width: usize,
     height: usize,
     format: PixelFormat,
@@ -1020,31 +1025,28 @@ pub fn encode_vardct(
     )
 }
 
-/// Encodes `pixels` as a lossy `VarDCT` JPEG XL codestream with explicit tuning options.
-///
-/// # Errors
-/// Returns [`EncodeError`] on invalid input, violated budgets, or encoder failure.
+/// Encodes one `VarDCT` frame (`FrameHeader` + TOC + sections) into `out`,
+/// charging all transient buffers against `budget` and releasing them before
+/// returning so consecutive animation frames do not accumulate working memory.
 #[allow(
     clippy::too_many_lines,
+    clippy::too_many_arguments,
     reason = "single linear frame assembly guarantees section order matches ISO/IEC 18181-1 TOC"
 )]
-pub fn encode_vardct_with_options(
+pub(crate) fn write_vardct_frame(
     pixels: &[u8],
     width: usize,
     height: usize,
     format: PixelFormat,
     config: &EncodeConfig,
     options: VardctOptions,
-) -> Result<Vec<u8>> {
-    if config.lossless {
-        return Err(EncodeError::InvalidConfig(
-            "VarDCT encoding is lossy; use encode_modular when lossless is true",
-        ));
-    }
-    validate_image_input(pixels, width, height, format, config)?;
-    check_vardct_working_budget(width, height, format, config.max_working_bytes)?;
-    let mut budget = WorkingBudget::new(config.max_working_bytes);
-
+    meta: &ImageMetadata,
+    duration: u32,
+    is_last: bool,
+    out: &mut BitWriter,
+    out_charged: &mut usize,
+    budget: &mut WorkingBudget,
+) -> Result<()> {
     let geom = GroupGeom::new(width, height);
     let num_blocks = geom
         .blocks_w
@@ -1061,17 +1063,9 @@ pub fn encode_vardct_with_options(
     let single = num_groups == 1;
 
     let alpha_quant = derive_alpha_quant(config, options);
-    let (xyb_planes, mut alpha_plane) = build_padded_xyb_and_alpha(
-        pixels,
-        width,
-        height,
-        format,
-        &geom,
-        alpha_quant,
-        &mut budget,
-    )?;
-    let dct_blocks =
-        forward_dct_all_blocks(&xyb_planes, geom.blocks_w, geom.blocks_h, &mut budget)?;
+    let (xyb_planes, mut alpha_plane) =
+        build_padded_xyb_and_alpha(pixels, width, height, format, &geom, alpha_quant, budget)?;
+    let dct_blocks = forward_dct_all_blocks(&xyb_planes, geom.blocks_w, geom.blocks_h, budget)?;
     budget.charge(num_blocks, "raw_quant map")?;
     let raw_quant = compute_raw_quant_map(
         &xyb_planes[1],
@@ -1105,7 +1099,7 @@ pub fn encode_vardct_with_options(
         global_scale,
         quant_lf,
         extra_precision,
-        &mut budget,
+        budget,
     )?;
     let dequant = library_dct8_dequant_matrix();
     let natural_order = natural_coeff_order_8x8();
@@ -1124,7 +1118,7 @@ pub fn encode_vardct_with_options(
             (width, height),
             mod_pred,
             &mut alpha_global_tokens,
-            &mut budget,
+            budget,
         )?;
     }
 
@@ -1156,7 +1150,7 @@ pub fn encode_vardct_with_options(
                 (rw, rh),
                 mod_pred,
                 &mut dc_toks,
-                &mut budget,
+                budget,
             )?;
         }
         lf_dc_tokens.push(dc_toks);
@@ -1172,7 +1166,7 @@ pub fn encode_vardct_with_options(
             cr_size,
             mod_pred,
             &mut meta_toks,
-            &mut budget,
+            budget,
         )?;
         push_modular_rect(
             &blue_corr_i32,
@@ -1181,7 +1175,7 @@ pub fn encode_vardct_with_options(
             cr_size,
             mod_pred,
             &mut meta_toks,
-            &mut budget,
+            budget,
         )?;
         // transform_and_quant channel: row 0 = transform_id 0 (DCT8x8), row 1 = raw_quant - 1.
         let tq_len = count.checked_mul(2).ok_or(EncodeError::SizeOverflow)?;
@@ -1199,7 +1193,7 @@ pub fn encode_vardct_with_options(
             (count, 2),
             mod_pred,
             &mut meta_toks,
-            &mut budget,
+            budget,
         )?;
         budget.release_vec(tq);
         push_modular_rect(
@@ -1209,7 +1203,7 @@ pub fn encode_vardct_with_options(
             (rw, rh),
             mod_pred,
             &mut meta_toks,
-            &mut budget,
+            budget,
         )?;
         lf_meta_tokens.push(meta_toks);
         lf_meta_counts.push(count);
@@ -1241,7 +1235,7 @@ pub fn encode_vardct_with_options(
                 (rw, rh),
                 mod_pred,
                 &mut toks,
-                &mut budget,
+                budget,
             )?;
             alpha_hf_tokens.push(toks);
         }
@@ -1266,7 +1260,7 @@ pub fn encode_vardct_with_options(
             &natural_order,
             global_scale,
             config.distance,
-            &mut budget,
+            budget,
         )?;
         hf_ac_groups.push(toks);
     }
@@ -1298,7 +1292,7 @@ pub fn encode_vardct_with_options(
         ac_token_slices.push(ac_toks);
     }
 
-    let ac_ctx_map = build_ac_context_map(&mut budget)?;
+    let ac_ctx_map = build_ac_context_map(budget)?;
     let ac_uint_cfgs =
         budget.alloc_filled(NUM_AC_CLUSTERS, HybridUintConfig::default(), "AC uint cfgs")?;
     let mod_uint_cfg = [HybridUintConfig::default()];
@@ -1324,14 +1318,9 @@ pub fn encode_vardct_with_options(
     if config.distance < 0.7 {
         fh.flags |= SKIP_ADAPTIVE_LF_SMOOTHING;
     }
+    fh.duration = duration;
+    fh.is_last = is_last;
 
-    let size = SizeHeader {
-        width: u32::try_from(width)
-            .map_err(|_| EncodeError::InvalidDimensions { width, height })?,
-        height: u32::try_from(height)
-            .map_err(|_| EncodeError::InvalidDimensions { width, height })?,
-    };
-    let meta = ImageMetadata::still(format.is_gray(), format.has_alpha(), true);
     let local_mod_hdr = GroupHeader::global_tree_only();
     let count_bits_for = |upper: usize| -> usize {
         if upper <= 1 {
@@ -1341,14 +1330,14 @@ pub fn encode_vardct_with_options(
         }
     };
 
-    let mut out = BitWriter::new(config.max_output_bytes.min(budget.remaining()));
-    let mut out_charged = 0usize;
-    write_file_header(size, &meta, &mut out)?;
-    fh.write(&meta, &mut out)?;
-    budget.sync_bw(&out, &mut out_charged, "output bitstream")?;
+    budget.clamp_bw(out, config.max_output_bytes, *out_charged);
+    fh.write(meta, out)?;
+    budget.sync_bw(out, out_charged, "output bitstream")?;
+    let out_used = out.total_bits().div_ceil(8);
+    let frame_out_limit = config.max_output_bytes.saturating_sub(out_used);
 
     if single {
-        let mut sec = BitWriter::new(config.max_output_bytes.min(budget.remaining()));
+        let mut sec = BitWriter::new(frame_out_limit.min(budget.remaining()));
         let mut sec_charged = 0usize;
         // LfGlobal
         sec.write_bool(true); // lf_quant_factors default
@@ -1359,8 +1348,8 @@ pub fn encode_vardct_with_options(
             mod_pred,
             &mut sec,
             &mut sec_charged,
-            config.max_output_bytes,
-            &mut budget,
+            frame_out_limit,
+            budget,
         )?;
         let (mod_stream, mod_table_bytes) = PreparedStream::write_header_multi(
             options.use_ans,
@@ -1370,8 +1359,8 @@ pub fn encode_vardct_with_options(
             &mod_uint_cfg,
             &mut sec,
             &mut sec_charged,
-            config.max_output_bytes,
-            &mut budget,
+            frame_out_limit,
+            budget,
         )?;
         if has_alpha {
             local_mod_hdr.write(&mut sec)?;
@@ -1379,8 +1368,8 @@ pub fn encode_vardct_with_options(
                 &alpha_global_tokens,
                 &mut sec,
                 &mut sec_charged,
-                config.max_output_bytes,
-                &mut budget,
+                frame_out_limit,
+                budget,
             )?;
         }
         // Lf(0): DC + HfMeta
@@ -1390,8 +1379,8 @@ pub fn encode_vardct_with_options(
             &lf_dc_tokens[0],
             &mut sec,
             &mut sec_charged,
-            config.max_output_bytes,
-            &mut budget,
+            frame_out_limit,
+            budget,
         )?;
         let ((_, _), (rw, rh)) = geom.lf_rect(0);
         let cbits = count_bits_for(rw * rh);
@@ -1401,8 +1390,8 @@ pub fn encode_vardct_with_options(
             &lf_meta_tokens[0],
             &mut sec,
             &mut sec_charged,
-            config.max_output_bytes,
-            &mut budget,
+            frame_out_limit,
+            budget,
         )?;
         budget.release_vec(mod_token_slices);
         budget.release_vec(alpha_global_tokens);
@@ -1411,7 +1400,7 @@ pub fn encode_vardct_with_options(
         budget.release_vec(lf_meta_counts);
         drop(mod_stream);
         budget.release(mod_table_bytes);
-        budget.clamp_bw(&mut sec, config.max_output_bytes, sec_charged);
+        budget.clamp_bw(&mut sec, frame_out_limit, sec_charged);
         // HfGlobal
         sec.write_bool(true); // dequant all_default
         // num_histograms = 1 -> 0 bits for single group
@@ -1424,16 +1413,16 @@ pub fn encode_vardct_with_options(
             &ac_uint_cfgs,
             &mut sec,
             &mut sec_charged,
-            config.max_output_bytes,
-            &mut budget,
+            frame_out_limit,
+            budget,
         )?;
         // Hf(0)
         ac_stream.write_tokens(
             &hf_ac_groups[0],
             &mut sec,
             &mut sec_charged,
-            config.max_output_bytes,
-            &mut budget,
+            frame_out_limit,
+            budget,
         )?;
         budget.release_vec(ac_token_slices);
         budget.release_vec_of_vecs(hf_ac_groups);
@@ -1441,19 +1430,19 @@ pub fn encode_vardct_with_options(
         budget.release_vec(ac_uint_cfgs);
         drop(ac_stream);
         budget.release(ac_table_bytes);
-        budget.clamp_bw(&mut sec, config.max_output_bytes, sec_charged);
+        budget.clamp_bw(&mut sec, frame_out_limit, sec_charged);
         let (sec_bytes, _) = budget.finalize_bw(sec, sec_charged, "VarDCT section buffer")?;
-        budget.clamp_bw(&mut out, config.max_output_bytes, out_charged);
-        write_toc(&mut out, &[sec_bytes.len()])?;
+        budget.clamp_bw(out, config.max_output_bytes, *out_charged);
+        write_toc(out, &[sec_bytes.len()])?;
         out.append_aligned_bytes(&sec_bytes);
+        budget.sync_bw(out, out_charged, "output bitstream")?;
         budget.release_vec(sec_bytes);
-        let (encoded, encoded_cap) = budget.finalize_bw(out, out_charged, "output bitstream")?;
-        budget.release(encoded_cap);
-        return Ok(encoded);
+        out.check()?;
+        return Ok(());
     }
 
     // Multi-group VarDCT: sections = [LfGlobal, Lf(0..), HfGlobal, Hf(0..)].
-    let mut lf_global_bw = BitWriter::new(config.max_output_bytes.min(budget.remaining()));
+    let mut lf_global_bw = BitWriter::new(frame_out_limit.min(budget.remaining()));
     let mut lf_global_charged = 0usize;
     lf_global_bw.write_bool(true); // lf_quant_factors default
     write_lf_global_vardct(global_scale, quant_lf, &mut lf_global_bw)?;
@@ -1463,8 +1452,8 @@ pub fn encode_vardct_with_options(
         mod_pred,
         &mut lf_global_bw,
         &mut lf_global_charged,
-        config.max_output_bytes,
-        &mut budget,
+        frame_out_limit,
+        budget,
     )?;
     let (mod_stream, mod_table_bytes) = PreparedStream::write_header_multi(
         options.use_ans,
@@ -1474,15 +1463,11 @@ pub fn encode_vardct_with_options(
         &mod_uint_cfg,
         &mut lf_global_bw,
         &mut lf_global_charged,
-        config.max_output_bytes,
-        &mut budget,
+        frame_out_limit,
+        budget,
     )?;
     budget.release_vec(mod_token_slices);
-    budget.clamp_bw(
-        &mut lf_global_bw,
-        config.max_output_bytes,
-        lf_global_charged,
-    );
+    budget.clamp_bw(&mut lf_global_bw, frame_out_limit, lf_global_charged);
     if has_alpha {
         local_mod_hdr.write(&mut lf_global_bw)?;
     }
@@ -1499,7 +1484,7 @@ pub fn encode_vardct_with_options(
     sections.push(lf_global_bytes);
 
     for g in 0..num_lf_groups {
-        let out_limit = config.max_output_bytes.saturating_sub(used);
+        let out_limit = frame_out_limit.saturating_sub(used);
         let mut bw = BitWriter::new(out_limit.min(budget.remaining()));
         let mut bw_charged = 0usize;
         bw.write_bits(u64::from(extra_precision), 2);
@@ -1509,7 +1494,7 @@ pub fn encode_vardct_with_options(
             &mut bw,
             &mut bw_charged,
             out_limit,
-            &mut budget,
+            budget,
         )?;
         let ((_, _), (rw, rh)) = geom.lf_rect(g);
         let cbits = count_bits_for(rw * rh);
@@ -1520,7 +1505,7 @@ pub fn encode_vardct_with_options(
             &mut bw,
             &mut bw_charged,
             out_limit,
-            &mut budget,
+            budget,
         )?;
         let (bytes, _) = budget.finalize_bw(bw, bw_charged, "LF section")?;
         used = used
@@ -1532,7 +1517,7 @@ pub fn encode_vardct_with_options(
     budget.release_vec_of_vecs(lf_meta_tokens);
     budget.release_vec(lf_meta_counts);
 
-    let hf_global_limit = config.max_output_bytes.saturating_sub(used);
+    let hf_global_limit = frame_out_limit.saturating_sub(used);
     let mut hf_global_bw = BitWriter::new(hf_global_limit.min(budget.remaining()));
     let mut hf_global_charged = 0usize;
     hf_global_bw.write_bool(true); // dequant all_default
@@ -1548,7 +1533,7 @@ pub fn encode_vardct_with_options(
         &mut hf_global_bw,
         &mut hf_global_charged,
         hf_global_limit,
-        &mut budget,
+        budget,
     )?;
     budget.release_vec(ac_token_slices);
     budget.release_vec(ac_ctx_map);
@@ -1562,7 +1547,7 @@ pub fn encode_vardct_with_options(
     sections.push(hf_global_bytes);
 
     for g in 0..num_groups {
-        let out_limit = config.max_output_bytes.saturating_sub(used);
+        let out_limit = frame_out_limit.saturating_sub(used);
         let mut bw = BitWriter::new(out_limit.min(budget.remaining()));
         let mut bw_charged = 0usize;
         // num_histograms == 1 -> 0 bits histogram_index
@@ -1571,7 +1556,7 @@ pub fn encode_vardct_with_options(
             &mut bw,
             &mut bw_charged,
             out_limit,
-            &mut budget,
+            budget,
         )?;
         if has_alpha {
             local_mod_hdr.write(&mut bw)?;
@@ -1580,7 +1565,7 @@ pub fn encode_vardct_with_options(
                 &mut bw,
                 &mut bw_charged,
                 out_limit,
-                &mut budget,
+                budget,
             )?;
         }
         let (bytes, _) = budget.finalize_bw(bw, bw_charged, "HF section")?;
@@ -1600,16 +1585,65 @@ pub fn encode_vardct_with_options(
     let mut sizes = Vec::new();
     budget.reserve_exact(&mut sizes, sections.len(), "VarDCT TOC sizes")?;
     sizes.extend(sections.iter().map(Vec::len));
-    budget.clamp_bw(&mut out, config.max_output_bytes, out_charged);
-    write_toc(&mut out, &sizes)?;
-    budget.sync_bw(&out, &mut out_charged, "output bitstream")?;
+    budget.clamp_bw(out, config.max_output_bytes, *out_charged);
+    write_toc(out, &sizes)?;
+    budget.sync_bw(out, out_charged, "output bitstream")?;
     for sec in sections {
-        budget.clamp_bw(&mut out, config.max_output_bytes, out_charged);
+        budget.clamp_bw(out, config.max_output_bytes, *out_charged);
         out.append_aligned_bytes(&sec);
-        budget.sync_bw(&out, &mut out_charged, "output bitstream")?;
+        budget.sync_bw(out, out_charged, "output bitstream")?;
         budget.release_vec(sec);
     }
     budget.release_vec(sizes);
+    out.check()?;
+    Ok(())
+}
+
+/// Encodes `pixels` as a lossy `VarDCT` JPEG XL codestream with explicit tuning options.
+///
+/// # Errors
+/// Returns [`EncodeError`] on invalid input, violated budgets, or encoder failure.
+pub fn encode_vardct_with_options(
+    pixels: &[u8],
+    width: usize,
+    height: usize,
+    format: PixelFormat,
+    config: &EncodeConfig,
+    options: VardctOptions,
+) -> Result<Vec<u8>> {
+    if config.lossless {
+        return Err(EncodeError::InvalidConfig(
+            "VarDCT encoding is lossy; use encode_modular when lossless is true",
+        ));
+    }
+    validate_image_input(pixels, width, height, format, config)?;
+    check_vardct_working_budget(width, height, format, config.max_working_bytes)?;
+    let mut budget = WorkingBudget::new(config.max_working_bytes);
+    let size = SizeHeader {
+        width: u32::try_from(width)
+            .map_err(|_| EncodeError::InvalidDimensions { width, height })?,
+        height: u32::try_from(height)
+            .map_err(|_| EncodeError::InvalidDimensions { width, height })?,
+    };
+    let meta = ImageMetadata::still(format.is_gray(), format.has_alpha(), true);
+    let mut out = BitWriter::new(config.max_output_bytes.min(budget.remaining()));
+    let mut out_charged = 0usize;
+    write_file_header(size, &meta, &mut out)?;
+    budget.sync_bw(&out, &mut out_charged, "output bitstream")?;
+    write_vardct_frame(
+        pixels,
+        width,
+        height,
+        format,
+        config,
+        options,
+        &meta,
+        0,
+        true,
+        &mut out,
+        &mut out_charged,
+        &mut budget,
+    )?;
     let (encoded, encoded_cap) = budget.finalize_bw(out, out_charged, "output bitstream")?;
     budget.release(encoded_cap);
     Ok(encoded)

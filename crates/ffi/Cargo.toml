@@ -142,8 +142,6 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-jxl-enc]
 opt-level = 3
-[profile.release-mobile.package.jxl-encoder]
-opt-level = 3
 [profile.release-mobile.package.fc-tiff]
 opt-level = 3
 [profile.release-mobile.package.fc-alac]

@@ -78,11 +78,8 @@ fc-mp3 = { path = "crates/deps/fc-mp3" }
 fc-h265 = { path = "crates/deps/fc-h265" }
 fc-h264 = { path = "crates/deps/fc-h264", default-features = false }
 fc-vp9 = { path = "crates/deps/fc-vp9", default-features = false }
-# JPEG XL decode is the in-tree `fc-jxl-dec` crate (see workspace deps above).
-# `jxl-encoder` provides multi-frame JXL animation encoding (AGPL-3.0-only OR
-# LicenseRef-Imazen-Commercial). Drop the default rate-control/butteraugli loops;
-# `std` + `parallel` are all the animation path needs.
-jxl-encoder = { version = "0.3.4", default-features = false, features = ["std", "parallel"] }
+# JPEG XL decode (`fc-jxl-dec`) and encode (`fc-jxl-enc`, including multi-frame
+# animation) are both in-tree zero-dependency crates (see workspace deps above).
 nvidia-video-codec-sdk = "0.4"
 fc-ogg = { path = "crates/deps/fc-ogg" }
 fc-vorbis = { path = "crates/deps/fc-vorbis" }
@@ -175,8 +172,6 @@ opt-level = 3
 opt-level = 3
 [profile.release-mobile.package.fc-jxl-enc]
 opt-level = 3
-[profile.release-mobile.package.jxl-encoder]
-opt-level = 3
 [profile.release-mobile.package.fc-tiff]
 opt-level = 3
 [profile.release-mobile.package.fc-alac]
@@ -261,9 +256,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fc-jxl-enc]
-opt-level = 3
-
-[profile.dev.package.jxl-encoder]
 opt-level = 3
 
 
