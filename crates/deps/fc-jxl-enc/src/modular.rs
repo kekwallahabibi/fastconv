@@ -114,7 +114,7 @@ impl Predictor {
     }
 }
 
-const fn clamped_gradient(left: i64, top: i64, topleft: i64) -> i64 {
+pub(crate) const fn clamped_gradient(left: i64, top: i64, topleft: i64) -> i64 {
     let min_v = if left < top { left } else { top };
     let max_v = if left > top { left } else { top };
     let grad = left + top - topleft;
@@ -123,18 +123,18 @@ const fn clamped_gradient(left: i64, top: i64, topleft: i64) -> i64 {
 }
 
 #[derive(Clone, Copy, Debug, Default)]
-struct Neighbors {
-    left: i32,
-    top: i32,
+pub(crate) struct Neighbors {
+    pub(crate) left: i32,
+    pub(crate) top: i32,
     toptop: i32,
-    topleft: i32,
+    pub(crate) topleft: i32,
     topright: i32,
     leftleft: i32,
     toprightright: i32,
 }
 
 impl Neighbors {
-    fn from_rect(buf: &[i32], width: usize, col: usize, row: usize) -> Self {
+    pub(crate) fn from_rect(buf: &[i32], width: usize, col: usize, row: usize) -> Self {
         let at = |cx: usize, cy: usize| buf[cy * width + cx];
         let left = if col > 0 {
             at(col - 1, row)

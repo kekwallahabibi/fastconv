@@ -107,6 +107,17 @@ impl BitWriter {
             .saturating_add(self.acc_bits)
     }
 
+    /// Current heap capacity of the backing buffer in bytes.
+    #[must_use]
+    pub const fn capacity(&self) -> usize {
+        self.buf.capacity()
+    }
+
+    /// Updates the maximum allowed finalized byte count for subsequent writes.
+    pub const fn set_max_bytes(&mut self, max_bytes: usize) {
+        self.max_bytes = max_bytes;
+    }
+
     /// Returns the first latched error, if any.
     ///
     /// # Errors
