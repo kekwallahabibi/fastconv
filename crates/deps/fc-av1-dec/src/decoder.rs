@@ -958,3 +958,39 @@ impl CoreDecoder {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managed::{ColorInfo, ColorPrimaries, ColorRange, TransferCharacteristics};
+
+    #[test]
+    fn retained_bytes_deduplicates_arc_refs_and_enforces_shared_cap() -> Result<()> {
+        let mut dec = CoreDecoder::new(Settings::default())?;
+        let color = ColorInfo {
+            primaries: ColorPrimaries::Unspecified,
+            transfer_characteristics: TransferCharacteristics::Unspecified,
+            matrix_coefficients: MatrixCoefficients::Unspecified,
+            color_range: ColorRange::Limited,
+        };
+        let frame = Arc::new(DecodedFrame::try_new(
+            64, 64, 64, 64, 1, 1, false, 8, color,
+        )?);
+        let one_bytes = frame.allocated_bytes();
+        for slot in &mut dec.refs {
+            slot.valid = true;
+            slot.frame = Some(Arc::clone(&frame));
+        }
+        assert_eq!(dec.retained_bytes(), one_bytes);
+        assert!(dec.check_budget(MAX_FRAME_BUFFER_BYTES - one_bytes).is_ok());
+        assert!(matches!(
+            dec.check_budget(MAX_FRAME_BUFFER_BYTES - one_bytes + 1),
+            Err(Error::ResourceLimit(_))
+        ));
+        dec.pending_tile_seen.reserve_exact(64);
+        assert!(dec.retained_bytes() >= one_bytes + 64);
+        dec.clear_pending();
+        assert_eq!(dec.retained_bytes(), one_bytes);
+        Ok(())
+    }
+}

@@ -1972,6 +1972,74 @@ fn set_frame_refs(
     Ok(())
 }
 
+/// One tile's byte slice and `(tile_num, tile_row, tile_col)` coordinates.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TileSlice<'a> {
+    pub(crate) tile_num: usize,
+    pub(crate) tile_row: usize,
+    pub(crate) tile_col: usize,
+    pub(crate) data: &'a [u8],
+}
+
+/// Parses `tile_group_obu(sz)` (Section 5.11.1) and returns tile slices.
+pub(crate) fn parse_tile_group<'a>(
+    payload: &'a [u8],
+    hdr: &FrameHeader,
+) -> Result<(usize, usize, Vec<TileSlice<'a>>)> {
+    let mut br = BitReader::new(payload)?;
+    let num_tiles = hdr.tile_cols * hdr.tile_rows;
+    let (tg_start, tg_end) = if num_tiles > 1 && br.read_bool()? {
+        let tile_bits = (hdr.tile_cols_log2 + hdr.tile_rows_log2) as u8;
+        let s = br.read_u32(tile_bits)? as usize;
+        let e = br.read_u32(tile_bits)? as usize;
+        (s, e)
+    } else {
+        (0, num_tiles.saturating_sub(1))
+    };
+    if tg_start > tg_end || tg_end >= num_tiles {
+        return Err(Error::invalid("invalid tile group range"));
+    }
+    br.byte_alignment()?;
+    let mut sz = payload.len().saturating_sub(br.byte_pos());
+    let count = tg_end - tg_start + 1;
+    let mut tiles = Vec::new();
+    tiles
+        .try_reserve_exact(count)
+        .map_err(|_| Error::OutOfMemory)?;
+    for tile_num in tg_start..=tg_end {
+        let tile_size = if tile_num == tg_end {
+            sz
+        } else {
+            let le_bytes = br.read_bytes(hdr.tile_size_bytes)?;
+            let mut val = 0_usize;
+            for (i, &b) in le_bytes.iter().enumerate() {
+                val |= usize::from(b) << (i * 8);
+            }
+            let size = val
+                .checked_add(1)
+                .ok_or_else(|| Error::invalid("tile size overflow"))?;
+            sz = sz
+                .checked_sub(hdr.tile_size_bytes)
+                .ok_or_else(|| Error::invalid("tile header overruns tile group"))?;
+            size
+        };
+        if tile_size > sz {
+            return Err(Error::invalid(
+                "tile size exceeds remaining tile group payload",
+            ));
+        }
+        let data = br.read_bytes(tile_size)?;
+        sz -= tile_size;
+        tiles.push(TileSlice {
+            tile_num,
+            tile_row: tile_num / hdr.tile_cols,
+            tile_col: tile_num % hdr.tile_cols,
+            data,
+        });
+    }
+    Ok((tg_start, tg_end, tiles))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2044,72 +2112,4 @@ mod tests {
         assert_eq!(out[2], 3); // LAST3 = next latest forward (6)
         Ok(())
     }
-}
-
-/// One tile's byte slice and `(tile_num, tile_row, tile_col)` coordinates.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct TileSlice<'a> {
-    pub(crate) tile_num: usize,
-    pub(crate) tile_row: usize,
-    pub(crate) tile_col: usize,
-    pub(crate) data: &'a [u8],
-}
-
-/// Parses `tile_group_obu(sz)` (Section 5.11.1) and returns tile slices.
-pub(crate) fn parse_tile_group<'a>(
-    payload: &'a [u8],
-    hdr: &FrameHeader,
-) -> Result<(usize, usize, Vec<TileSlice<'a>>)> {
-    let mut br = BitReader::new(payload)?;
-    let num_tiles = hdr.tile_cols * hdr.tile_rows;
-    let (tg_start, tg_end) = if num_tiles > 1 && br.read_bool()? {
-        let tile_bits = (hdr.tile_cols_log2 + hdr.tile_rows_log2) as u8;
-        let s = br.read_u32(tile_bits)? as usize;
-        let e = br.read_u32(tile_bits)? as usize;
-        (s, e)
-    } else {
-        (0, num_tiles.saturating_sub(1))
-    };
-    if tg_start > tg_end || tg_end >= num_tiles {
-        return Err(Error::invalid("invalid tile group range"));
-    }
-    br.byte_alignment()?;
-    let mut sz = payload.len().saturating_sub(br.byte_pos());
-    let count = tg_end - tg_start + 1;
-    let mut tiles = Vec::new();
-    tiles
-        .try_reserve_exact(count)
-        .map_err(|_| Error::OutOfMemory)?;
-    for tile_num in tg_start..=tg_end {
-        let tile_size = if tile_num == tg_end {
-            sz
-        } else {
-            let le_bytes = br.read_bytes(hdr.tile_size_bytes)?;
-            let mut val = 0_usize;
-            for (i, &b) in le_bytes.iter().enumerate() {
-                val |= usize::from(b) << (i * 8);
-            }
-            let size = val
-                .checked_add(1)
-                .ok_or_else(|| Error::invalid("tile size overflow"))?;
-            sz = sz
-                .checked_sub(hdr.tile_size_bytes)
-                .ok_or_else(|| Error::invalid("tile header overruns tile group"))?;
-            size
-        };
-        if tile_size > sz {
-            return Err(Error::invalid(
-                "tile size exceeds remaining tile group payload",
-            ));
-        }
-        let data = br.read_bytes(tile_size)?;
-        sz -= tile_size;
-        tiles.push(TileSlice {
-            tile_num,
-            tile_row: tile_num / hdr.tile_cols,
-            tile_col: tile_num % hdr.tile_cols,
-            data,
-        });
-    }
-    Ok((tg_start, tg_end, tiles))
 }

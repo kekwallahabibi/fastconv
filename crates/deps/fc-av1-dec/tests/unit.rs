@@ -160,3 +160,52 @@ fn flush_resets_sequence_and_frame_id_length_is_capped() -> fc_av1_dec::Result<(
     ));
     Ok(())
 }
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
+#[test]
+fn decodes_intrabc_256x256_bit_exact_against_libdav1d_and_libaom() -> fc_av1_dec::Result<()> {
+    const IBC_OBU: &[u8] = include_bytes!("intrabc_256x256.obu");
+    let mut decoder = Decoder::new()?;
+    let frame = decoder
+        .decode(IBC_OBU)?
+        .ok_or_else(|| Error::InvalidData("expected decoded intrabc frame".to_owned()))?;
+    assert_eq!((frame.width(), frame.height()), (256, 256));
+    assert_eq!(frame.bit_depth(), 8);
+    assert_eq!(frame.pixel_layout(), PixelLayout::I420);
+    let Planes::Depth8(planes) = frame.planes() else {
+        return Err(Error::InvalidData("expected 8-bit planes".to_owned()));
+    };
+    let mut y = Vec::new();
+    for row in planes.y().rows() {
+        y.extend_from_slice(row);
+    }
+    let mut u = Vec::new();
+    for row in planes
+        .u()
+        .ok_or_else(|| Error::InvalidData("missing U plane".to_owned()))?
+        .rows()
+    {
+        u.extend_from_slice(row);
+    }
+    let mut v = Vec::new();
+    for row in planes
+        .v()
+        .ok_or_else(|| Error::InvalidData("missing V plane".to_owned()))?
+        .rows()
+    {
+        v.extend_from_slice(row);
+    }
+    // Reference FNV-1a-64 hashes verified identical on libdav1d and libaom-av1 (ffmpeg n9.1).
+    assert_eq!(fnv1a_64(&y), 0x91a0_3d29_46fd_c7b1);
+    assert_eq!(fnv1a_64(&u), 0x9349_a227_9c5e_e535);
+    assert_eq!(fnv1a_64(&v), 0x4f94_94d3_6e1c_e7db);
+    Ok(())
+}
