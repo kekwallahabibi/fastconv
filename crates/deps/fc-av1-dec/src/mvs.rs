@@ -58,6 +58,15 @@ impl MotionField {
         Ok(Self { w8, h8, data })
     }
 
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        u64::try_from(
+            self.data
+                .capacity()
+                .saturating_mul(std::mem::size_of::<MotionVector>()),
+        )
+        .unwrap_or(u64::MAX)
+    }
+
     #[inline]
     pub(crate) fn get(&self, ref_frame: usize, y8: usize, x8: usize) -> MotionVector {
         if self.w8 == 0 || ref_frame >= NUM_REF_FRAMES || y8 >= self.h8 || x8 >= self.w8 {

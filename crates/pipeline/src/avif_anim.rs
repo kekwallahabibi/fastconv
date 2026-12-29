@@ -41,10 +41,10 @@ use fc_yuv::{
 use fc_yuv::{YuvRange as SimdRange, YuvStandardMatrix};
 
 use crate::PipelineError;
-#[cfg(feature = "img-avif-dec")]
-use crate::isobmff_seq::primary_dimensions;
 #[cfg(feature = "img-avif-enc")]
 use crate::isobmff_seq::{ImageSequence, SeqCodecConfig, SeqSample, write_image_sequence};
+#[cfg(feature = "img-avif-dec")]
+use crate::isobmff_seq::{primary_coded_dimensions, primary_dimensions};
 use crate::video_anim::{ANIM_MEMORY_LIMIT, AnimFrameInfo, byte_len, even_dim};
 #[cfg(feature = "img-avif-dec")]
 use crate::video_anim::{
@@ -741,8 +741,9 @@ where
         .try_reserve_exact(needed)
         .map_err(|_| decode_error(path, "AVIF pixel buffer allocation failed"))?;
     pixel_buf.resize(needed, 0);
+    let (coded_w, coded_h) = primary_coded_dimensions(&bytes).unwrap_or((width, height));
     let mut scratch = PlaneScratch::default();
-    let settings = decoder_settings(width, height, frame_memory_limit);
+    let settings = decoder_settings(coded_w.max(width), coded_h.max(height), frame_memory_limit);
     let mut color_decoder = Rav1dDecoder::with_settings(settings.clone())
         .map_err(|err| decode_error(path, format!("failed to create AV1 decoder: {err}")))?;
     let mut alpha_decoder = if has_alpha {

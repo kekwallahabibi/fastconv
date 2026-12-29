@@ -5,8 +5,8 @@
 use crate::bits::{clip1, clip3_i32, tile_log2};
 use crate::cdf::{SymbolDecoder, TileCdfs};
 use crate::enums::{
-    ALTREF_FRAME, ALTREF2_FRAME, BLOCK_4X4, BLOCK_8X8, BLOCK_16X16, BLOCK_32X32, BLOCK_64X64,
-    BLOCK_128X128, BLOCK_INVALID, BWDREF_FRAME, CFL_MAX_BLOCK_SIZE, COMPOUND_AVERAGE,
+    ALTREF_FRAME, ALTREF2_FRAME, BILINEAR, BLOCK_4X4, BLOCK_8X8, BLOCK_16X16, BLOCK_32X32,
+    BLOCK_64X64, BLOCK_128X128, BLOCK_INVALID, BWDREF_FRAME, CFL_MAX_BLOCK_SIZE, COMPOUND_AVERAGE,
     COMPOUND_DIFFWTD, COMPOUND_DISTANCE, COMPOUND_INTRA, COMPOUND_WEDGE, DC_PRED, DCT_DCT,
     EIGHTTAP, FRAME_LF_COUNT, GLOBAL_GLOBALMV, GLOBALMV, GOLDEN_FRAME, H_PRED, II_DC_PRED,
     II_H_PRED, II_V_PRED, INTRA_FRAME, LAST_FRAME, LAST2_FRAME, LAST3_FRAME, LOCALWARP,
@@ -116,6 +116,7 @@ pub(crate) struct TileCtx<'a> {
     pub(crate) angle_delta_uv: i32,
     pub(crate) block_decoded: Box<[[[bool; 34]; 34]; 3]>,
     // Per-block inter state
+    pub(crate) cur_use_intrabc: bool,
     pub(crate) cur_ref_frame: [i8; 2],
     pub(crate) cur_mv: [MotionVector; 2],
     pub(crate) cur_interp_filter: [u8; 2],
@@ -234,6 +235,8 @@ impl<'a> TileCtx<'a> {
             angle_delta_y: 0,
             angle_delta_uv: 0,
             block_decoded: Box::new([[[false; 34]; 34]; 3]),
+            // Per-block inter state
+            cur_use_intrabc: false,
             cur_ref_frame: [INTRA_FRAME as i8, NONE_FRAME],
             cur_mv: [MotionVector::ZERO; 2],
             cur_interp_filter: [EIGHTTAP; 2],
@@ -646,6 +649,7 @@ impl<'a> TileCtx<'a> {
             && (r & usize::from(sub_y)) + h4 > usize::from(sub_y);
 
         // Mode info
+        self.cur_use_intrabc = false;
         let (segment_id, skip, y_mode, uv_mode, is_inter) = if self.hdr.is_intra() {
             self.cur_ref_frame = [INTRA_FRAME as i8, NONE_FRAME];
             self.cur_mv = [MotionVector::ZERO; 2];
@@ -688,6 +692,7 @@ impl<'a> TileCtx<'a> {
             comp_group_idx: self.cur_comp_group_idx,
             compound_idx: self.cur_compound_idx,
             motion_mode: self.cur_motion_mode,
+            use_intrabc: self.cur_use_intrabc,
             decoded: true,
             ..MiInfo::default()
         };
@@ -720,8 +725,10 @@ impl<'a> TileCtx<'a> {
             }
         }
 
-        // Compute inter / interintra prediction for the entire block before residuals (Section 5.11.33)
-        if is_inter {
+        // Compute inter / interintra / intrabc prediction for the entire block before residuals (Section 5.11.33)
+        if self.cur_use_intrabc {
+            self.compute_intrabc_prediction(r, c, bsize, has_chroma)?;
+        } else if is_inter {
             self.compute_inter_prediction(r, c, bsize, y_mode, has_chroma)?;
         }
 
@@ -886,7 +893,106 @@ impl<'a> TileCtx<'a> {
         self.read_delta_qindex_lf(r, c, bsize, skip, sym)?;
         self.read_deltas = false;
         if self.hdr.allow_intrabc && sym.read_symbol(&mut self.cdfs.intrabc)? != 0 {
-            return Err(Error::unsupported("AV1 intrabc block not yet decoded"));
+            let stack = find_mv_stack(
+                self.hdr,
+                self.mi_grid,
+                self.mfmvs,
+                self.mi_row_start,
+                self.mi_row_end,
+                self.mi_col_start,
+                self.mi_col_end,
+                r,
+                c,
+                bsize,
+                [INTRA_FRAME as i8, NONE_FRAME],
+                false,
+            );
+            let sb128 = u8::from(self.seq.use_128x128_superblock);
+            let sb_mi = 16_usize << usize::from(sb128);
+            let pred_mv = if !stack.ref_stack_mv[0][0].is_zero() {
+                stack.ref_stack_mv[0][0]
+            } else if !stack.ref_stack_mv[1][0].is_zero() {
+                stack.ref_stack_mv[1][0]
+            } else if r < self.mi_row_start + sb_mi {
+                MotionVector {
+                    row: 0,
+                    col: -((512_i16 << sb128) + 2048),
+                }
+            } else {
+                MotionVector {
+                    row: -(512_i16 << sb128),
+                    col: 0,
+                }
+            };
+            let diff = self.read_mv(sym)?;
+            let raw_row = (i32::from(pred_mv.row) + i32::from(diff.row)).clamp(-16384, 16384);
+            let raw_col = (i32::from(pred_mv.col) + i32::from(diff.col)).clamp(-16384, 16384);
+            let bw4 = usize::from(NUM_4X4_BLOCKS_WIDE[bsize as usize]);
+            let bh4 = usize::from(NUM_4X4_BLOCKS_HIGH[bsize as usize]);
+            let mut border_left = (self.mi_col_start * 4) as isize;
+            let mut border_top = (self.mi_row_start * 4) as isize;
+            if has_chroma {
+                if bw4 < 2 && self.seq.subsampling_x != 0 {
+                    border_left += 4;
+                }
+                if bh4 < 2 && self.seq.subsampling_y != 0 {
+                    border_top += 4;
+                }
+            }
+            let border_right = (((self.mi_col_end + (bw4 - 1)) & !(bw4 - 1)) * 4) as isize;
+            let mut src_left = (c * 4) as isize + (raw_col as isize >> 3);
+            let mut src_top = (r * 4) as isize + (raw_row as isize >> 3);
+            let mut src_right = src_left + (bw4 * 4) as isize;
+            let mut src_bottom = src_top + (bh4 * 4) as isize;
+            if src_left < border_left {
+                let d = border_left - src_left;
+                src_left += d;
+                src_right += d;
+            } else if src_right > border_right {
+                let d = src_right - border_right;
+                src_left -= d;
+                src_right -= d;
+            }
+            if src_top < border_top {
+                let d = border_top - src_top;
+                src_top += d;
+                src_bottom += d;
+            }
+            let sb_shift = 4 + usize::from(sb128);
+            let sb_px_shift = 6 + usize::from(sb128);
+            let sbx = ((c >> sb_shift) << sb_px_shift) as isize;
+            let sby = ((r >> sb_shift) << sb_px_shift) as isize;
+            let sb_size = 1_isize << sb_px_shift;
+            if src_bottom > sby && src_right > sbx {
+                if src_top - border_top >= src_bottom - sby {
+                    let d = src_bottom - sby;
+                    src_top -= d;
+                    src_bottom -= d;
+                } else if src_left - border_left >= src_right - sbx {
+                    let d = src_right - sbx;
+                    src_left -= d;
+                    src_right -= d;
+                }
+            }
+            if src_bottom > sby + sb_size {
+                let d = src_bottom - (sby + sb_size);
+                src_top -= d;
+                src_bottom -= d;
+            }
+            if src_bottom > sby && src_right > sbx || src_left < 0 || src_top < 0 {
+                return Err(Error::invalid("intrabc displacement vector out of range"));
+            }
+            let dv = MotionVector {
+                row: ((src_top - (r * 4) as isize) * 8) as i16,
+                col: ((src_left - (c * 4) as isize) * 8) as i16,
+            };
+            self.cur_use_intrabc = true;
+            self.cur_ref_frame = [INTRA_FRAME as i8, NONE_FRAME];
+            self.cur_mv = [dv, MotionVector::ZERO];
+            self.cur_interp_filter = [BILINEAR, BILINEAR];
+            self.cur_motion_mode = SIMPLE;
+            self.cur_compound_type = COMPOUND_AVERAGE;
+            return Ok((segment_id, skip, DC_PRED, DC_PRED, true));
         }
 
         let cols = self.hdr.mi_cols;
@@ -1928,6 +2034,90 @@ impl<'a> TileCtx<'a> {
         let signed = if sign { -(mag as i32) } else { mag as i32 };
         #[allow(clippy::cast_possible_truncation, reason = "MV diff fits i16")]
         Ok(signed.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
+    }
+
+    fn compute_intrabc_prediction(
+        &mut self,
+        mi_row: usize,
+        mi_col: usize,
+        bsize: u8,
+        has_chroma: bool,
+    ) -> Result<()> {
+        let num_planes = if has_chroma { self.seq.num_planes } else { 1 };
+        let dv = self.cur_mv[0];
+        let dx_luma = i32::from(dv.col) >> 3;
+        let dy_luma = i32::from(dv.row) >> 3;
+        for plane in 0..num_planes {
+            let p_bsize = if plane == 0 {
+                bsize
+            } else {
+                get_plane_residual_size(
+                    bsize,
+                    plane,
+                    self.seq.subsampling_x,
+                    self.seq.subsampling_y,
+                )
+            };
+            if p_bsize == BLOCK_INVALID {
+                continue;
+            }
+            let (sx, sy) = if plane == 0 {
+                (0_u8, 0_u8)
+            } else {
+                (self.seq.subsampling_x, self.seq.subsampling_y)
+            };
+            let base_x = ((mi_col & !usize::from(sx)) * 4) >> sx;
+            let base_y = ((mi_row & !usize::from(sy)) * 4) >> sy;
+            let pw = usize::from(NUM_4X4_BLOCKS_WIDE[p_bsize as usize]) * 4;
+            let ph = usize::from(NUM_4X4_BLOCKS_HIGH[p_bsize as usize]) * 4;
+            let stride = self.strides[plane];
+            let plane_buf = &self.planes[plane];
+            let max_h = plane_buf.len().checked_div(stride).unwrap_or(0);
+            if max_h == 0 {
+                return Err(Error::invalid("intrabc plane buffer is empty"));
+            }
+            let src_x_int = base_x as isize + (dx_luma as isize >> sx);
+            let src_y_int = base_y as isize + (dy_luma as isize >> sy);
+            let frac_x = sx != 0 && (dx_luma & 1) != 0;
+            let frac_y = sy != 0 && (dy_luma & 1) != 0;
+            let read_px = |x: isize, y: isize| -> u16 {
+                let cx = x.clamp(0, stride as isize - 1) as usize;
+                let cy = y.clamp(0, max_h as isize - 1) as usize;
+                plane_buf[cy * stride + cx]
+            };
+            let needed = pw.saturating_mul(ph);
+            let scratch = &mut self.pred0_scratch[..needed];
+            for yy in 0..ph {
+                let sy0 = src_y_int + yy as isize;
+                for xx in 0..pw {
+                    let sx0 = src_x_int + xx as isize;
+                    let val = match (frac_x, frac_y) {
+                        (false, false) => read_px(sx0, sy0),
+                        (true, false) => (read_px(sx0, sy0) + read_px(sx0 + 1, sy0) + 1) >> 1,
+                        (false, true) => (read_px(sx0, sy0) + read_px(sx0, sy0 + 1) + 1) >> 1,
+                        (true, true) => {
+                            let s = u32::from(read_px(sx0, sy0))
+                                + u32::from(read_px(sx0 + 1, sy0))
+                                + u32::from(read_px(sx0, sy0 + 1))
+                                + u32::from(read_px(sx0 + 1, sy0 + 1));
+                            ((s + 2) >> 2) as u16
+                        }
+                    };
+                    scratch[yy * pw + xx] = i32::from(val);
+                }
+            }
+            let dst_plane = &mut self.planes[plane];
+            for yy in 0..ph {
+                let dst_row = (base_y + yy) * stride + base_x;
+                for (d, &s) in dst_plane[dst_row..dst_row + pw]
+                    .iter_mut()
+                    .zip(scratch[yy * pw..(yy + 1) * pw].iter())
+                {
+                    *d = s as u16;
+                }
+            }
+        }
+        Ok(())
     }
 
     #[allow(

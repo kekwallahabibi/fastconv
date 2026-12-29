@@ -147,8 +147,8 @@ fn filter_narrow4(p: &mut [i32], q: &mut [i32], use_outer_taps: bool, bit_depth:
         0
     };
     f = clip3_i32(f + 3 * (qs0 - ps0), lo, hi);
-    let f1 = clip3_i32((f + 4) >> 3, lo, hi);
-    let f2 = clip3_i32((f + 3) >> 3, lo, hi);
+    let f1 = clip3_i32(f + 4, lo, hi) >> 3;
+    let f2 = clip3_i32(f + 3, lo, hi) >> 3;
     p[0] = clip3_i32(p[0] + f2, 0, bd_max);
     q[0] = clip3_i32(q[0] - f1, 0, bd_max);
     if !use_outer_taps {
@@ -1097,4 +1097,17 @@ fn box_filter<F: Fn(isize, isize) -> u16>(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_narrow4_clamps_before_shift() {
+        let mut p = [100_i32, 100];
+        let mut q = [143_i32, 143];
+        filter_narrow4(&mut p, &mut q, false, 8);
+        assert_eq!((p[0], q[0]), (115, 128));
+    }
 }

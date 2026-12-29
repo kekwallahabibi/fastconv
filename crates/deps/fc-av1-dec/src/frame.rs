@@ -231,6 +231,20 @@ impl DecodedFrame {
         })
     }
 
+    /// Returns exact heap capacity held by this frame's plane buffers (bytes).
+    pub(crate) fn allocated_bytes(&self) -> u64 {
+        let plane_bytes = |p: &PlaneData| -> usize {
+            match p {
+                PlaneData::U8(v) => v.capacity(),
+                PlaneData::U16(v) => v.capacity().saturating_mul(std::mem::size_of::<u16>()),
+            }
+        };
+        let total = plane_bytes(&self.y)
+            .saturating_add(self.u.as_ref().map_or(0, plane_bytes))
+            .saturating_add(self.v.as_ref().map_or(0, plane_bytes));
+        u64::try_from(total).unwrap_or(u64::MAX)
+    }
+
     pub(crate) fn y_u8(&self) -> &[u8] {
         self.y.as_u8()
     }
@@ -453,7 +467,8 @@ impl Default for RefSlot {
 }
 
 /// Validates that a reference slot is initialized, format-compatible, and
-/// within AV1 Section 6.8.4 scaling bounds (2x upscale, 16x downscale).
+/// within AV1 Section 6.8.4 scaling bounds (`rw <= 2 * fw`, `fw <= 16 * rw`,
+/// and equivalent bounds for height).
 pub(crate) fn validate_ref_slot<'a>(
     slot: &'a RefSlot,
     frame_w: u32,
@@ -480,7 +495,7 @@ pub(crate) fn validate_ref_slot<'a>(
     let rh = u64::from(slot.frame_height);
     let fw = u64::from(frame_w);
     let fh = u64::from(frame_h);
-    if rw == 0 || rh == 0 || fw > 2 * rw || rw > 16 * fw || fh > 2 * rh || rh > 16 * fh {
+    if rw == 0 || rh == 0 || rw > 2 * fw || fw > 16 * rw || rh > 2 * fh || fh > 16 * rh {
         return Err(Error::invalid(
             "reference frame dimensions exceed AV1 scaling limits",
         ));
@@ -525,5 +540,92 @@ pub(crate) const fn clip_coord(coord: isize, len: usize) -> usize {
         #[allow(clippy::cast_sign_loss, reason = "coord > 0")]
         let u = coord as usize;
         if u >= len { len - 1 } else { u }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managed::{ColorPrimaries, ColorRange, MatrixCoefficients, TransferCharacteristics};
+
+    #[test]
+    fn validate_ref_slot_uses_normative_scaling_direction() -> Result<()> {
+        let seq = SequenceHeader {
+            seq_profile: 0,
+            still_picture: false,
+            reduced_still_picture_header: false,
+            equal_picture_interval: false,
+            decoder_model_info_present_flag: false,
+            buffer_delay_length_minus_1: 0,
+            buffer_removal_time_length_minus_1: 0,
+            frame_presentation_time_length_minus_1: 0,
+            operating_points_cnt_minus_1: 0,
+            operating_point_idc: [0; 32],
+            decoder_model_present_for_this_op: [false; 32],
+            frame_width_bits: 12,
+            frame_height_bits: 12,
+            max_frame_width: 3840,
+            max_frame_height: 2160,
+            frame_id_numbers_present_flag: false,
+            delta_frame_id_length_minus_2: 0,
+            additional_frame_id_length_minus_1: 0,
+            use_128x128_superblock: false,
+            enable_filter_intra: false,
+            enable_intra_edge_filter: false,
+            enable_interintra_compound: false,
+            enable_masked_compound: false,
+            enable_warped_motion: false,
+            enable_dual_filter: false,
+            enable_order_hint: false,
+            enable_jnt_comp: false,
+            enable_ref_frame_mvs: false,
+            seq_force_screen_content_tools: 0,
+            seq_force_integer_mv: 0,
+            order_hint_bits: 0,
+            enable_superres: false,
+            enable_cdef: false,
+            enable_restoration: false,
+            bit_depth: 8,
+            mono_chrome: false,
+            num_planes: 3,
+            subsampling_x: 1,
+            subsampling_y: 1,
+            chroma_sample_position: 0,
+            separate_uv_delta_q: false,
+            film_grain_params_present: false,
+            color_info: ColorInfo {
+                primaries: ColorPrimaries::Unspecified,
+                transfer_characteristics: TransferCharacteristics::Unspecified,
+                matrix_coefficients: MatrixCoefficients::Unspecified,
+                color_range: ColorRange::Limited,
+            },
+        };
+        let frame = Arc::new(DecodedFrame::try_new(
+            640,
+            360,
+            640,
+            360,
+            1,
+            1,
+            false,
+            8,
+            seq.color_info,
+        )?);
+        let slot = RefSlot {
+            valid: true,
+            upscaled_width: 640,
+            frame_height: 360,
+            bit_depth: 8,
+            subsampling_x: 1,
+            subsampling_y: 1,
+            mono_chrome: false,
+            frame: Some(frame),
+            ..RefSlot::default()
+        };
+        // Valid 3x upscale from 640x360 ref to 1920x1080 current frame.
+        assert!(validate_ref_slot(&slot, 1920, 1080, &seq).is_ok());
+        // Invalid >2x downscale from 640x360 ref to 319x180 current frame.
+        assert!(validate_ref_slot(&slot, 319, 180, &seq).is_err());
+        Ok(())
     }
 }

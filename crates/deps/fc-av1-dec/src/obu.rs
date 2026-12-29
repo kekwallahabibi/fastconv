@@ -519,6 +519,7 @@ pub(crate) struct FilmGrainParams {
 pub(crate) struct FrameHeader {
     pub(crate) show_existing_frame: bool,
     pub(crate) frame_to_show_map_idx: usize,
+    pub(crate) display_frame_id: Option<u32>,
     pub(crate) frame_type: FrameType,
     pub(crate) show_frame: bool,
     pub(crate) showable_frame: bool,
@@ -675,6 +676,7 @@ pub(crate) fn parse_frame_header(
     let mut hdr = FrameHeader {
         show_existing_frame: false,
         frame_to_show_map_idx: 0,
+        display_frame_id: None,
         frame_type: FrameType::KeyFrame,
         show_frame: true,
         showable_frame: false,
@@ -780,7 +782,7 @@ pub(crate) fn parse_frame_header(
                 let _fpt = br.read_bits(n)?;
             }
             if seq.frame_id_numbers_present_flag {
-                let _display_frame_id = br.read_bits(id_len)?;
+                hdr.display_frame_id = Some(br.read_u32(id_len)?);
             }
             if !is_frame_obu {
                 br.trailing_bits()?;
@@ -1868,8 +1870,6 @@ fn set_frame_refs(
     gold_frame_idx: u8,
     out: &mut [u8; REFS_PER_FRAME],
 ) -> Result<()> {
-    const REF_FRAME_LIST: [usize; 5] = [1, 2, 5, 4, 3]; // LAST2, LAST3, BWDREF, ALTREF2, GOLDEN
-    let _ = REF_FRAME_LIST;
     let mut used = [false; NUM_REF_FRAMES];
     let mut ref_idx = [i8::from(-1); REFS_PER_FRAME];
     ref_idx[0] = i8::try_from(last_frame_idx).map_err(|_| Error::invalid("bad last_frame_idx"))?;
@@ -1882,54 +1882,62 @@ fn set_frame_refs(
     for (i, slot) in refs.iter().enumerate() {
         shifted_hints[i] = cur_oh + get_relative_dist(slot.order_hint, order_hint, seq);
     }
-    let last_oh = shifted_hints[usize::from(last_frame_idx)];
-    let gold_oh = shifted_hints[usize::from(gold_frame_idx)];
 
-    let find_latest = |used: &[bool; NUM_REF_FRAMES], cur: i32| -> Option<usize> {
+    let find_latest_forward = |used: &[bool; NUM_REF_FRAMES], cur: i32| -> Option<usize> {
         let mut best: Option<(usize, i32)> = None;
         for (i, &u) in used.iter().enumerate() {
             let h = shifted_hints[i];
-            if !u && h <= cur && best.is_none_or(|(_, bh)| h >= bh) {
+            if !u && h <= cur && best.is_none_or(|(_, bh)| h > bh) {
                 best = Some((i, h));
             }
         }
         best.map(|(i, _)| i)
     };
-    let find_earliest = |used: &[bool; NUM_REF_FRAMES], cur: i32| -> Option<usize> {
+    let find_latest_backward = |used: &[bool; NUM_REF_FRAMES], cur: i32| -> Option<usize> {
         let mut best: Option<(usize, i32)> = None;
         for (i, &u) in used.iter().enumerate() {
             let h = shifted_hints[i];
-            if !u && h >= cur && best.is_none_or(|(_, bh)| h <= bh) {
+            if !u && h >= cur && best.is_none_or(|(_, bh)| h > bh) {
+                best = Some((i, h));
+            }
+        }
+        best.map(|(i, _)| i)
+    };
+    let find_earliest_backward = |used: &[bool; NUM_REF_FRAMES], cur: i32| -> Option<usize> {
+        let mut best: Option<(usize, i32)> = None;
+        for (i, &u) in used.iter().enumerate() {
+            let h = shifted_hints[i];
+            if !u && h >= cur && best.is_none_or(|(_, bh)| h < bh) {
                 best = Some((i, h));
             }
         }
         best.map(|(i, _)| i)
     };
 
-    if let Some(alt) = find_latest(&used, cur_oh) {
+    if let Some(alt) = find_latest_backward(&used, cur_oh) {
         #[allow(clippy::cast_possible_truncation, reason = "alt < 8")]
         {
             ref_idx[6] = alt as i8; // ALTREF
         }
         used[alt] = true;
     }
-    if let Some(bwd) = find_earliest(&used, cur_oh) {
+    if let Some(bwd) = find_earliest_backward(&used, cur_oh) {
         #[allow(clippy::cast_possible_truncation, reason = "bwd < 8")]
         {
             ref_idx[4] = bwd as i8; // BWDREF
         }
         used[bwd] = true;
     }
-    if let Some(alt2) = find_earliest(&used, cur_oh) {
+    if let Some(alt2) = find_earliest_backward(&used, cur_oh) {
         #[allow(clippy::cast_possible_truncation, reason = "alt2 < 8")]
         {
             ref_idx[5] = alt2 as i8; // ALTREF2
         }
         used[alt2] = true;
     }
-    for slot_pos in [1_usize, 2, 5, 4, 3] {
+    for slot_pos in [1_usize, 2, 4, 5, 3] {
         if ref_idx[slot_pos] < 0
-            && let Some(cand) = find_latest(&used, cur_oh)
+            && let Some(cand) = find_latest_forward(&used, cur_oh)
         {
             #[allow(clippy::cast_possible_truncation, reason = "cand < 8")]
             {
@@ -1947,7 +1955,6 @@ fn set_frame_refs(
             earliest_any = i;
         }
     }
-    let _ = (last_oh, gold_oh);
     for (i, dst) in out.iter_mut().enumerate() {
         let v = if ref_idx[i] < 0 {
             earliest_any
@@ -1963,6 +1970,80 @@ fn set_frame_refs(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_frame_refs_selects_altref_from_future_and_bwdref_before_altref2() -> Result<()> {
+        let seq = SequenceHeader {
+            seq_profile: 0,
+            still_picture: false,
+            reduced_still_picture_header: false,
+            equal_picture_interval: false,
+            decoder_model_info_present_flag: false,
+            buffer_delay_length_minus_1: 0,
+            buffer_removal_time_length_minus_1: 0,
+            frame_presentation_time_length_minus_1: 0,
+            operating_points_cnt_minus_1: 0,
+            operating_point_idc: [0; 32],
+            decoder_model_present_for_this_op: [false; 32],
+            frame_width_bits: 8,
+            frame_height_bits: 8,
+            max_frame_width: 64,
+            max_frame_height: 64,
+            frame_id_numbers_present_flag: false,
+            delta_frame_id_length_minus_2: 0,
+            additional_frame_id_length_minus_1: 0,
+            use_128x128_superblock: false,
+            enable_filter_intra: false,
+            enable_intra_edge_filter: false,
+            enable_interintra_compound: false,
+            enable_masked_compound: false,
+            enable_warped_motion: false,
+            enable_dual_filter: false,
+            enable_order_hint: true,
+            enable_jnt_comp: false,
+            enable_ref_frame_mvs: false,
+            seq_force_screen_content_tools: 0,
+            seq_force_integer_mv: 0,
+            order_hint_bits: 8,
+            enable_superres: false,
+            enable_cdef: false,
+            enable_restoration: false,
+            bit_depth: 8,
+            mono_chrome: false,
+            num_planes: 3,
+            subsampling_x: 1,
+            subsampling_y: 1,
+            chroma_sample_position: 0,
+            separate_uv_delta_q: false,
+            film_grain_params_present: false,
+            color_info: ColorInfo {
+                primaries: ColorPrimaries::Unspecified,
+                transfer_characteristics: TransferCharacteristics::Unspecified,
+                matrix_coefficients: MatrixCoefficients::Unspecified,
+                color_range: ColorRange::Limited,
+            },
+        };
+        let hints = [9_u32, 8, 7, 6, 5, 11, 12, 13];
+        let refs: [RefSlot; NUM_REF_FRAMES] = std::array::from_fn(|i| RefSlot {
+            order_hint: hints[i],
+            ..RefSlot::default()
+        });
+        let mut out = [0_u8; REFS_PER_FRAME];
+        set_frame_refs(&seq, &refs, 10, 0, 1, &mut out)?;
+        assert_eq!(out[0], 0); // LAST
+        assert_eq!(out[3], 1); // GOLDEN
+        assert_eq!(out[6], 7); // ALTREF = latest backward (13)
+        assert_eq!(out[4], 5); // BWDREF = earliest backward (11)
+        assert_eq!(out[5], 6); // ALTREF2 = next earliest backward (12)
+        assert_eq!(out[1], 2); // LAST2 = latest forward (7)
+        assert_eq!(out[2], 3); // LAST3 = next latest forward (6)
+        Ok(())
+    }
 }
 
 /// One tile's byte slice and `(tile_num, tile_row, tile_col)` coordinates.

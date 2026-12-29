@@ -32,6 +32,7 @@ pub(crate) struct CoreDecoder {
     pending_mi: Vec<MiInfo>,
     pending_dlf: Vec<[i8; 4]>,
     pending_cdfs: Option<Box<TileCdfs>>,
+    pending_update_cdfs: Option<Box<TileCdfs>>,
     pending_lr: [Vec<RestorationUnit>; 3],
     pending_lr_cols: [usize; 3],
     pending_lr_rows: [usize; 3],
@@ -59,6 +60,7 @@ impl CoreDecoder {
             pending_mi: Vec::new(),
             pending_dlf: Vec::new(),
             pending_cdfs: None,
+            pending_update_cdfs: None,
             pending_lr: [Vec::new(), Vec::new(), Vec::new()],
             pending_lr_cols: [0; 3],
             pending_lr_rows: [0; 3],
@@ -95,17 +97,124 @@ impl CoreDecoder {
         self.pending_hdr = None;
         self.pending_planes = None;
         self.pending_strides = [0; 3];
-        self.pending_mi.clear();
-        self.pending_dlf.clear();
+        self.pending_mi = Vec::new();
+        self.pending_dlf = Vec::new();
         self.pending_cdfs = None;
-        for lr in &mut self.pending_lr {
-            lr.clear();
-        }
+        self.pending_update_cdfs = None;
+        self.pending_lr = [Vec::new(), Vec::new(), Vec::new()];
         self.pending_lr_cols = [0; 3];
         self.pending_lr_rows = [0; 3];
         self.pending_mfmvs = MotionField::empty();
-        self.pending_tile_seen.clear();
+        self.pending_tile_seen = Vec::new();
         self.tiles_decoded = 0;
+    }
+
+    /// Computes total heap bytes held across unique reference slots, queued
+    /// outputs, and pending frame buffers (deduplicating shared `Arc`s).
+    fn retained_bytes(&self) -> u64 {
+        let mut total = 0_u64;
+        let mut seen_frames: Vec<*const DecodedFrame> = Vec::new();
+        let mut seen_segs: Vec<*const u8> = Vec::new();
+        let mut seen_mvs: Vec<*const SavedMv> = Vec::new();
+        let mut add_frame = |arc: &Arc<DecodedFrame>| -> u64 {
+            let ptr = Arc::as_ptr(arc);
+            if seen_frames.contains(&ptr) {
+                0
+            } else {
+                seen_frames.push(ptr);
+                arc.allocated_bytes()
+            }
+        };
+        for slot in &self.refs {
+            if let Some(frame) = &slot.frame {
+                total = total.saturating_add(add_frame(frame));
+            }
+            if !slot.saved_seg_ids.is_empty() {
+                let ptr = slot.saved_seg_ids.as_ptr();
+                if !seen_segs.contains(&ptr) {
+                    seen_segs.push(ptr);
+                    total = total.saturating_add(
+                        u64::try_from(slot.saved_seg_ids.len()).unwrap_or(u64::MAX),
+                    );
+                }
+            }
+            if !slot.saved_mvs.is_empty() {
+                let ptr = slot.saved_mvs.as_ptr();
+                if !seen_mvs.contains(&ptr) {
+                    seen_mvs.push(ptr);
+                    let bytes = slot
+                        .saved_mvs
+                        .len()
+                        .saturating_mul(std::mem::size_of::<SavedMv>());
+                    total = total.saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+                }
+            }
+        }
+        for out in &self.out_queue {
+            total = total.saturating_add(add_frame(&out.inner));
+        }
+        if let Some(planes) = &self.pending_planes {
+            total = total.saturating_add(Self::planes_capacity_bytes(planes));
+        }
+        total = total.saturating_add(
+            u64::try_from(
+                self.pending_mi
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<MiInfo>()),
+            )
+            .unwrap_or(u64::MAX),
+        );
+        total = total.saturating_add(
+            u64::try_from(
+                self.pending_dlf
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<[i8; 4]>()),
+            )
+            .unwrap_or(u64::MAX),
+        );
+        total = total
+            .saturating_add(u64::try_from(self.pending_tile_seen.capacity()).unwrap_or(u64::MAX));
+        for lr in &self.pending_lr {
+            total = total.saturating_add(
+                u64::try_from(
+                    lr.capacity()
+                        .saturating_mul(std::mem::size_of::<RestorationUnit>()),
+                )
+                .unwrap_or(u64::MAX),
+            );
+        }
+        if self.pending_cdfs.is_some() {
+            total =
+                total.saturating_add(u64::try_from(std::mem::size_of::<TileCdfs>()).unwrap_or(0));
+        }
+        if self.pending_update_cdfs.is_some() {
+            total =
+                total.saturating_add(u64::try_from(std::mem::size_of::<TileCdfs>()).unwrap_or(0));
+        }
+        total = total.saturating_add(self.pending_mfmvs.allocated_bytes());
+        total
+    }
+
+    fn planes_capacity_bytes(planes: &[Vec<u16>; 3]) -> u64 {
+        let cap = planes[0]
+            .capacity()
+            .saturating_add(planes[1].capacity())
+            .saturating_add(planes[2].capacity())
+            .saturating_mul(std::mem::size_of::<u16>());
+        u64::try_from(cap).unwrap_or(u64::MAX)
+    }
+
+    fn check_budget(&self, extra_bytes: u64) -> Result<()> {
+        let live = self.retained_bytes();
+        let projected = live
+            .checked_add(extra_bytes)
+            .ok_or_else(|| Error::limit("decoder memory budget overflow"))?;
+        if projected > MAX_FRAME_BUFFER_BYTES {
+            return Err(Error::limit(format!(
+                "decoder live memory {projected} bytes exceeds 1 GiB shared budget"
+            )));
+        }
+        Ok(())
     }
 
     fn process_obus(&mut self, data: &[u8]) -> Result<()> {
@@ -200,6 +309,13 @@ impl CoreDecoder {
             if !self.refs[idx].valid {
                 return Err(Error::invalid("show_existing_frame references empty slot"));
             }
+            if let Some(expected_id) = hdr.display_frame_id
+                && self.refs[idx].frame_id != expected_id
+            {
+                return Err(Error::invalid(
+                    "show_existing_frame display_frame_id mismatch",
+                ));
+            }
             let slot = self.refs[idx].clone();
             if slot.frame_type == FrameType::KeyFrame as u8 {
                 for dst in &mut self.refs {
@@ -208,8 +324,26 @@ impl CoreDecoder {
             }
             if let Some(frame_arc) = slot.frame {
                 if seq.film_grain_params_present && slot.film_grain.apply_grain {
-                    let mut frame = frame_arc.try_clone()?;
                     let slot_planes = if slot.mono_chrome { 1 } else { 3 };
+                    let (yw, yh, _) = frame_arc.plane_dims(0);
+                    let (uvw, uvh, _) = if slot.mono_chrome {
+                        (0, 0, 0)
+                    } else {
+                        frame_arc.plane_dims(1)
+                    };
+                    let grain_bytes = u64::try_from(yw)
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(u64::try_from(yh).unwrap_or(u64::MAX))
+                        .saturating_add(
+                            u64::try_from(uvw)
+                                .unwrap_or(u64::MAX)
+                                .saturating_mul(u64::try_from(uvh).unwrap_or(u64::MAX))
+                                .saturating_mul(2),
+                        )
+                        .saturating_mul(4);
+                    let grain_extra = frame_arc.allocated_bytes().saturating_add(grain_bytes);
+                    self.check_budget(grain_extra)?;
+                    let mut frame = frame_arc.try_clone()?;
                     let dw = frame.width as usize;
                     let dh = frame.height as usize;
                     let mut tmp = [Vec::new(), Vec::new(), Vec::new()];
@@ -295,11 +429,7 @@ impl CoreDecoder {
                     )?)
                 })
                 .ok_or_else(|| Error::limit("working buffer bytes overflow"))?;
-        if u64::try_from(working_bytes).unwrap_or(u64::MAX) > MAX_FRAME_BUFFER_BYTES {
-            return Err(Error::limit(
-                "padded AV1 working buffer exceeds 1 GiB safety cap",
-            ));
-        }
+        self.check_budget(u64::try_from(working_bytes).unwrap_or(u64::MAX))?;
         let mut y = Vec::new();
         y.try_reserve_exact(y_len).map_err(|_| Error::OutOfMemory)?;
         y.resize(y_len, 0);
@@ -369,6 +499,7 @@ impl CoreDecoder {
         self.pending_mi = mi;
         self.pending_dlf = dlf;
         self.pending_cdfs = Some(cdfs);
+        self.pending_update_cdfs = None;
         self.pending_lr = lr_units;
         self.pending_lr_cols = lr_cols;
         self.pending_lr_rows = lr_rows;
@@ -451,7 +582,7 @@ impl CoreDecoder {
             self.tiles_decoded += 1;
         }
         if let Some(sc) = saved_cdfs_out {
-            self.pending_cdfs = Some(sc);
+            self.pending_update_cdfs = Some(sc);
         }
         if self.tiles_decoded == total_tiles {
             self.finalize_frame()?;
@@ -485,8 +616,10 @@ impl CoreDecoder {
         );
 
         // Save pre-CDEF copy only when loop restoration needs stripe boundaries (Section 7.17.6)
+        let planes_bytes = Self::planes_capacity_bytes(&planes);
         let mut pre_cdef: [Vec<u16>; 3] = if hdr.uses_lr && !hdr.all_lossless && !hdr.allow_intrabc
         {
+            self.check_budget(planes_bytes.saturating_mul(2))?;
             let clone_one = |src: &[u16]| -> Result<Vec<u16>> {
                 let mut out = Vec::new();
                 out.try_reserve_exact(src.len())
@@ -504,10 +637,37 @@ impl CoreDecoder {
         };
 
         // 2. CDEF (Section 7.15)
+        if seq.enable_cdef && !hdr.coded_lossless && !hdr.allow_intrabc {
+            let live_copy = planes_bytes
+                .saturating_mul(2)
+                .saturating_add(Self::planes_capacity_bytes(&pre_cdef));
+            self.check_budget(live_copy)?;
+        }
         apply_cdef(&mut planes, strides, &hdr, &seq, &self.pending_mi)?;
 
         // 3. Superres horizontal upsampling (Section 7.16)
         if hdr.upscaled_width != hdr.frame_width {
+            let mut up_bytes = 0_u64;
+            for plane in 0..seq.num_planes {
+                let sx = if plane == 0 { 0 } else { seq.subsampling_x };
+                let sy = if plane == 0 { 0 } else { seq.subsampling_y };
+                let src_h = (hdr.frame_height as usize).div_ceil(1 << sy);
+                let dst_w = (hdr.upscaled_width as usize).div_ceil(1 << sx);
+                let plane_len = dst_w
+                    .checked_mul(src_h)
+                    .ok_or_else(|| Error::limit("superres plane overflow"))?;
+                let mult = if pre_cdef[plane].is_empty() { 1 } else { 2 };
+                up_bytes = up_bytes.saturating_add(
+                    u64::try_from(plane_len)
+                        .unwrap_or(u64::MAX)
+                        .saturating_mul(2 * mult),
+                );
+            }
+            self.check_budget(
+                planes_bytes
+                    .saturating_add(Self::planes_capacity_bytes(&pre_cdef))
+                    .saturating_add(up_bytes),
+            )?;
             let mut up_planes = [Vec::new(), Vec::new(), Vec::new()];
             let mut up_pre = [Vec::new(), Vec::new(), Vec::new()];
             let mut up_strides = strides;
@@ -566,6 +726,13 @@ impl CoreDecoder {
         }
 
         // 4. Loop Restoration (Section 7.17)
+        if hdr.uses_lr && !hdr.all_lossless && !hdr.allow_intrabc {
+            self.check_budget(
+                Self::planes_capacity_bytes(&planes)
+                    .saturating_mul(2)
+                    .saturating_add(Self::planes_capacity_bytes(&pre_cdef)),
+            )?;
+        }
         apply_loop_restoration(
             &mut planes,
             &pre_cdef,
@@ -576,10 +743,37 @@ impl CoreDecoder {
             self.pending_lr_cols,
             self.pending_lr_rows,
         )?;
+        drop(pre_cdef);
 
         // Build clean reference DecodedFrame (before film grain!)
         let display_w = hdr.upscaled_width;
         let display_h = hdr.frame_height;
+        let ref_sample_bytes = if seq.bit_depth == 8 { 1_u64 } else { 2_u64 };
+        let disp_y = u64::from(display_w).saturating_mul(u64::from(display_h));
+        let disp_uv = if seq.mono_chrome {
+            0
+        } else {
+            u64::from(display_w.div_ceil(1_u32 << seq.subsampling_x))
+                .saturating_mul(u64::from(display_h.div_ceil(1_u32 << seq.subsampling_y)))
+        };
+        let ref_bytes = disp_y
+            .saturating_add(disp_uv.saturating_mul(2))
+            .saturating_mul(ref_sample_bytes);
+        let save_meta_bytes = if hdr.refresh_frame_flags != 0 {
+            u64::try_from(
+                self.pending_mi
+                    .len()
+                    .saturating_mul(1 + std::mem::size_of::<SavedMv>()),
+            )
+            .unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        self.check_budget(
+            Self::planes_capacity_bytes(&planes)
+                .saturating_add(ref_bytes)
+                .saturating_add(save_meta_bytes),
+        )?;
         let mut ref_frame = DecodedFrame::try_new(
             display_w,
             display_h,
@@ -623,7 +817,12 @@ impl CoreDecoder {
         }
 
         // Update reference frame slots per refresh_frame_flags (Section 7.19 & 7.20)
-        let saved_cdfs: Option<Arc<TileCdfs>> = self.pending_cdfs.take().map(Arc::from);
+        let saved_cdfs: Option<Arc<TileCdfs>> = self
+            .pending_update_cdfs
+            .take()
+            .or_else(|| self.pending_cdfs.take())
+            .map(Arc::from);
+        self.pending_cdfs = None;
         let saved_seg: Arc<[u8]> = if hdr.refresh_frame_flags != 0 {
             let mut seg = Vec::new();
             seg.try_reserve_exact(self.pending_mi.len())
@@ -713,6 +912,14 @@ impl CoreDecoder {
         // 5. Film grain (applied only on displayed output, never ref frames!)
         if hdr.show_frame {
             if hdr.film_grain.apply_grain {
+                let grain_bytes = disp_y
+                    .saturating_add(disp_uv.saturating_mul(2))
+                    .saturating_mul(4);
+                self.check_budget(
+                    Self::planes_capacity_bytes(&planes)
+                        .saturating_add(ref_frame_arc.allocated_bytes())
+                        .saturating_add(grain_bytes),
+                )?;
                 let mut out_frame = ref_frame_arc.try_clone()?;
                 apply_film_grain(
                     &mut planes,
@@ -747,7 +954,7 @@ impl CoreDecoder {
                 });
             }
         }
-        self.pending_tile_seen.clear();
+        self.clear_pending();
         Ok(())
     }
 }

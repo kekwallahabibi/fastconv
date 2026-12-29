@@ -113,15 +113,16 @@ impl<'a> BitReader<'a> {
 
     /// Section 4.10.3: `uvlc()`.
     pub(crate) fn read_uvlc(&mut self) -> Result<u32> {
-        let mut leading_zeros = 0_u8;
+        let mut leading_zeros = 0_u32;
         while !self.read_bool()? {
-            leading_zeros += 1;
-            if leading_zeros >= 32 {
-                return Ok(u32::MAX);
-            }
+            leading_zeros = leading_zeros.saturating_add(1);
         }
-        let val = self.read_bits(leading_zeros)?;
-        let base = (1_u64 << leading_zeros) - 1;
+        if leading_zeros >= 32 {
+            return Ok(u32::MAX);
+        }
+        let lz = u8::try_from(leading_zeros).map_err(|_| Error::invalid("uvlc overflow"))?;
+        let val = self.read_bits(lz)?;
+        let base = (1_u64 << lz) - 1;
         u32::try_from(val.saturating_add(base)).map_err(|_| Error::invalid("uvlc overflow"))
     }
 
@@ -332,5 +333,20 @@ pub(crate) const fn round2_signed_i64(x: i64, n: u8) -> i64 {
         round2_i64(x, n)
     } else {
         -round2_i64(-x, n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_uvlc_consumes_terminator_after_32_zeros() -> Result<()> {
+        // 32 zero bits, terminating 1 bit, then trailing flag 0 bit (padded to 5 bytes).
+        let data = [0x00, 0x00, 0x00, 0x00, 0x80];
+        let mut br = BitReader::new(&data)?;
+        assert_eq!(br.read_uvlc()?, u32::MAX);
+        assert_eq!(br.bit_pos(), 33);
+        Ok(())
     }
 }
