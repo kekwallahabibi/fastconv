@@ -425,6 +425,11 @@ pub fn parse_slice_header(
         let prev = prev_header.ok_or(DecodeError::Invalid(
             "dependent slice without preceding independent slice",
         ))?;
+        if pps_id != prev.pps_id {
+            return Err(DecodeError::Invalid(
+                "dependent slice pps_id differs from preceding independent slice",
+            ));
+        }
         let mut cloned = prev.clone();
         cloned.nal_unit_type = header.nal_unit_type;
         cloned.temporal_id = header.temporal_id;
@@ -501,6 +506,9 @@ pub fn parse_slice_header(
                     .try_reserve_exact(total_lt)
                     .map_err(|_| DecodeError::Allocation("slice long-term RPS"))?;
                 let mut prev_msb_cycle = 0_u32;
+                let max_msb_cycle = 1_u32
+                    .checked_shl(32_u32.saturating_sub(u32::from(sps.log2_max_poc_lsb)))
+                    .unwrap_or(u32::MAX);
                 for i in 0..total_lt {
                     let (poc_lsb, used_by_curr_pic) = if i < num_lt_sps {
                         let idx = if sps.lt_ref_pics.len() > 1 {
@@ -519,21 +527,25 @@ pub fn parse_slice_header(
                         (lsb, used)
                     };
                     let delta_msb_present = r.read_flag()?;
-                    let delta_msb_cycle = if delta_msb_present {
-                        let cycle = r.read_ue()?;
-                        let acc = if i > 0 && i != num_lt_sps {
-                            prev_msb_cycle
-                                .checked_add(cycle)
-                                .ok_or(DecodeError::Overflow("delta_poc_msb_cycle_lt"))?
-                        } else {
-                            cycle
-                        };
-                        prev_msb_cycle = acc;
-                        acc
+                    let cycle = if delta_msb_present {
+                        let raw = r.read_ue()?;
+                        if raw > max_msb_cycle {
+                            return Err(DecodeError::Invalid("delta_poc_msb_cycle_lt"));
+                        }
+                        raw
                     } else {
-                        prev_msb_cycle = 0;
                         0
                     };
+                    // §7.4.7.1 eq. (7-38): accumulate from previous entry except
+                    // at i == 0 or i == num_lt_sps; absent delta implies 0.
+                    let delta_msb_cycle = if i > 0 && i != num_lt_sps {
+                        prev_msb_cycle
+                            .checked_add(cycle)
+                            .ok_or(DecodeError::Overflow("delta_poc_msb_cycle_lt"))?
+                    } else {
+                        cycle
+                    };
+                    prev_msb_cycle = delta_msb_cycle;
                     sh.lt_refs.push(LongTermRefEntry {
                         poc_lsb,
                         used_by_curr_pic,
@@ -721,6 +733,18 @@ pub fn parse_slice_header(
     Ok(sh)
 }
 
+struct WeightScale {
+    has_chroma: bool,
+    chroma_denom: i32,
+    luma_default: i32,
+    chroma_default: i32,
+    luma_off_shift: u32,
+    chroma_off_shift: u32,
+    luma_off_bounds: (i32, i32),
+    chroma_delta_bounds: (i32, i32),
+    chroma_half: i32,
+}
+
 fn parse_pred_weight_table(
     r: &mut BitReader<'_>,
     sps: &Sps,
@@ -748,19 +772,36 @@ fn parse_pred_weight_table(
     } else {
         0
     };
-    let luma_default = 1_i32 << t.luma_log2_weight_denom;
-    let chroma_default = 1_i32 << t.chroma_log2_weight_denom;
-    let off_shift = if sps.rext.high_precision_offsets {
-        0_u32
-    } else {
-        u32::from(sps.bit_depth_chroma.saturating_sub(8))
-    };
-    let luma_off_shift = if sps.rext.high_precision_offsets {
-        0_u32
-    } else {
-        u32::from(sps.bit_depth_luma.saturating_sub(8))
-    };
+    let luma_half = 1_i32 << sps.bit_depth_luma.saturating_sub(1);
     let chroma_half = 1_i32 << sps.bit_depth_chroma.saturating_sub(1);
+    let high_prec = sps.rext.high_precision_offsets;
+    let scale = WeightScale {
+        has_chroma,
+        chroma_denom,
+        luma_default: 1_i32 << t.luma_log2_weight_denom,
+        chroma_default: 1_i32 << t.chroma_log2_weight_denom,
+        luma_off_shift: if high_prec {
+            0
+        } else {
+            u32::from(sps.bit_depth_luma.saturating_sub(8))
+        },
+        chroma_off_shift: if high_prec {
+            0
+        } else {
+            u32::from(sps.bit_depth_chroma.saturating_sub(8))
+        },
+        luma_off_bounds: if high_prec {
+            (-luma_half, luma_half - 1)
+        } else {
+            (-128, 127)
+        },
+        chroma_delta_bounds: if high_prec {
+            (-4 * chroma_half, 4 * chroma_half - 1)
+        } else {
+            (-512, 511)
+        },
+        chroma_half,
+    };
 
     let num_lists = if sh.slice_type == SliceType::B { 2 } else { 1 };
     for list in 0..num_lists {
@@ -770,56 +811,73 @@ fn parse_pred_weight_table(
             sh.num_ref_idx_l1_active
         })
         .min(16);
-        let mut luma_flag = [false; 16];
-        let mut chroma_flag = [false; 16];
-        for flag in &mut luma_flag[..count] {
+        parse_pred_weight_list(r, &scale, &mut t, list, count)?;
+    }
+    Ok(t)
+}
+
+fn parse_pred_weight_list(
+    r: &mut BitReader<'_>,
+    s: &WeightScale,
+    t: &mut PredWeightTable,
+    list: usize,
+    count: usize,
+) -> DecodeResult<()> {
+    let mut luma_flag = [false; 16];
+    let mut chroma_flag = [false; 16];
+    for flag in &mut luma_flag[..count] {
+        *flag = r.read_flag()?;
+    }
+    if s.has_chroma {
+        for flag in &mut chroma_flag[..count] {
             *flag = r.read_flag()?;
         }
-        if has_chroma {
-            for flag in &mut chroma_flag[..count] {
-                *flag = r.read_flag()?;
+    }
+    for i in 0..count {
+        if luma_flag[i] {
+            let dw = r.read_se()?;
+            if !(-128..=127).contains(&dw) {
+                return Err(DecodeError::Invalid("delta_luma_weight out of range"));
             }
+            let off = r.read_se()?;
+            if !(s.luma_off_bounds.0..=s.luma_off_bounds.1).contains(&off) {
+                return Err(DecodeError::Invalid("luma_offset out of range"));
+            }
+            t.luma_weight[list][i] = s.luma_default + dw;
+            t.luma_offset[list][i] = off
+                .checked_mul(1_i32 << s.luma_off_shift)
+                .ok_or(DecodeError::Overflow("luma_offset overflow"))?;
+        } else {
+            t.luma_weight[list][i] = s.luma_default;
+            t.luma_offset[list][i] = 0;
         }
-        for i in 0..count {
-            if luma_flag[i] {
+        if chroma_flag[i] {
+            for j in 0..2 {
                 let dw = r.read_se()?;
                 if !(-128..=127).contains(&dw) {
-                    return Err(DecodeError::Invalid("delta_luma_weight out of range"));
+                    return Err(DecodeError::Invalid("delta_chroma_weight out of range"));
                 }
-                let off = r.read_se()?;
-                t.luma_weight[list][i] = luma_default + dw;
-                t.luma_offset[list][i] = off
-                    .checked_mul(1_i32 << luma_off_shift)
-                    .ok_or(DecodeError::Overflow("luma_offset overflow"))?;
-            } else {
-                t.luma_weight[list][i] = luma_default;
-                t.luma_offset[list][i] = 0;
+                let delta_off = r.read_se()?;
+                if !(s.chroma_delta_bounds.0..=s.chroma_delta_bounds.1).contains(&delta_off) {
+                    return Err(DecodeError::Invalid("delta_chroma_offset out of range"));
+                }
+                let weight = s.chroma_default + dw;
+                let scaled_delta = i64::from(delta_off) * (1_i64 << s.chroma_off_shift);
+                let predicted = (i64::from(s.chroma_half) * i64::from(weight)) >> s.chroma_denom;
+                let offset = (i64::from(s.chroma_half) + scaled_delta - predicted)
+                    .clamp(i64::from(-s.chroma_half), i64::from(s.chroma_half - 1));
+                t.chroma_weight[list][i][j] = weight;
+                t.chroma_offset[list][i][j] = i32::try_from(offset)
+                    .map_err(|_| DecodeError::Overflow("chroma_offset overflow"))?;
             }
-            if chroma_flag[i] {
-                for j in 0..2 {
-                    let dw = r.read_se()?;
-                    if !(-128..=127).contains(&dw) {
-                        return Err(DecodeError::Invalid("delta_chroma_weight out of range"));
-                    }
-                    let delta_off = r.read_se()?;
-                    let weight = chroma_default + dw;
-                    let scaled_delta = i64::from(delta_off) * (1_i64 << off_shift);
-                    let predicted = (i64::from(chroma_half) * i64::from(weight)) >> chroma_denom;
-                    let offset = (i64::from(chroma_half) + scaled_delta - predicted)
-                        .clamp(i64::from(-chroma_half), i64::from(chroma_half - 1));
-                    t.chroma_weight[list][i][j] = weight;
-                    t.chroma_offset[list][i][j] = i32::try_from(offset)
-                        .map_err(|_| DecodeError::Overflow("chroma_offset overflow"))?;
-                }
-            } else {
-                for j in 0..2 {
-                    t.chroma_weight[list][i][j] = chroma_default;
-                    t.chroma_offset[list][i][j] = 0;
-                }
+        } else {
+            for j in 0..2 {
+                t.chroma_weight[list][i][j] = s.chroma_default;
+                t.chroma_offset[list][i][j] = 0;
             }
         }
     }
-    Ok(t)
+    Ok(())
 }
 
 /// Counts `NumPocTotalCurr` (§7.4.7.2) used by reference-list modification.
@@ -869,16 +927,17 @@ pub fn derive_poc(
         prev_tid0_high
     };
     let poc = msb.wrapping_add(lsb);
-    let is_rasl_radl_subnonref = matches!(
-        nal_unit_type,
-        NalUnitType::RaslN
-            | NalUnitType::RaslR
-            | NalUnitType::RadlN
-            | NalUnitType::RadlR
-            | NalUnitType::TrailN
-            | NalUnitType::TsaN
-            | NalUnitType::StsaN
-    );
+    let is_rasl_radl_subnonref = nal_unit_type.is_non_ref()
+        || matches!(
+            nal_unit_type,
+            NalUnitType::RaslN
+                | NalUnitType::RaslR
+                | NalUnitType::RadlN
+                | NalUnitType::RadlR
+                | NalUnitType::TrailN
+                | NalUnitType::TsaN
+                | NalUnitType::StsaN
+        );
     if temporal_id == 0 && !is_rasl_radl_subnonref {
         (poc, slice_poc_lsb, msb)
     } else {
@@ -924,8 +983,15 @@ pub fn apply_rps(sh: &SliceHeader, sps: &Sps, dpb: &mut Dpb) -> RefPicSet {
     for entry in &sh.lt_refs {
         let lsb = i32::try_from(entry.poc_lsb).unwrap_or(0);
         let target = if entry.delta_poc_msb_present {
-            let cycle = i32::try_from(entry.delta_poc_msb_cycle).unwrap_or(0);
-            poc - cycle.wrapping_mul(max_poc_lsb) - (poc.rem_euclid(max_poc_lsb) - lsb)
+            let max_poc_lsb_u32 = 1_u32 << u32::from(sps.log2_max_poc_lsb);
+            let cycle_delta = i32::from_ne_bytes(
+                entry
+                    .delta_poc_msb_cycle
+                    .wrapping_mul(max_poc_lsb_u32)
+                    .to_ne_bytes(),
+            );
+            poc.wrapping_sub(cycle_delta)
+                .wrapping_sub(poc.rem_euclid(max_poc_lsb).wrapping_sub(lsb))
         } else {
             dpb.find_lt_by_lsb(lsb, max_poc_lsb).map_or(lsb, |p| p.poc)
         };

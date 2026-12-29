@@ -257,9 +257,9 @@ fn skip_sub_layer_hrd(
     Ok(())
 }
 
-/// Quantization scaling lists (§7.3.4, §7.4.5), stored in upright-diagonal
-/// scan order as transmitted (4×4 = 16 coeffs, 8×8/16×16/32×32 = 64 coeffs
-/// with DC coefficients for 16×16 and 32×32).
+/// Quantization scaling lists (§7.3.4, §7.4.5), stored in raster order
+/// `[y * width + x]` (4×4 = 16 coeffs, 8×8/16×16/32×32 = 64 coeffs with DC
+/// coefficients for 16×16 and 32×32).
 #[cfg(feature = "decoder")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScalingLists {
@@ -377,6 +377,9 @@ fn read_explicit_scaling_list(
             return Err(Error::Invalid("scaling_list_delta_coef"));
         }
         next_coef = (next_coef + delta + 256) & 0xFF;
+        if next_coef == 0 {
+            return Err(Error::Invalid("scaling_list_coef"));
+        }
         let val = u8::try_from(next_coef).map_err(|_| Error::Invalid("scaling_list_coef"))?;
         if size_id == 0 {
             let (x, y) = SCAN_DIAG_4X4[i];

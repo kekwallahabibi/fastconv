@@ -354,6 +354,20 @@ impl Picture {
         if !matches!(bit_depth_luma, 8 | 10) || !matches!(bit_depth_chroma, 8 | 10) {
             return Err(DecodeError::Unsupported("only 8-bit and 10-bit HEVC"));
         }
+        if width == 0 || height == 0 {
+            return Err(DecodeError::Invalid("zero coded picture dimension"));
+        }
+        let crop_w = crop
+            .0
+            .checked_add(crop.2)
+            .ok_or(DecodeError::Overflow("crop horizontal overflow"))?;
+        let crop_h = crop
+            .1
+            .checked_add(crop.3)
+            .ok_or(DecodeError::Overflow("crop vertical overflow"))?;
+        if crop_w >= width || crop_h >= height {
+            return Err(DecodeError::Invalid("conformance window covers picture"));
+        }
         let cw = width.div_ceil(sub_w);
         let ch = height.div_ceil(sub_h);
         let y_plane = Plane::try_new(width, height)?;
@@ -407,8 +421,10 @@ impl Picture {
     #[must_use]
     pub const fn output_size(&self) -> (usize, usize) {
         (
-            self.width.saturating_sub(self.crop.0 + self.crop.2),
-            self.height.saturating_sub(self.crop.1 + self.crop.3),
+            self.width
+                .saturating_sub(self.crop.0.saturating_add(self.crop.2)),
+            self.height
+                .saturating_sub(self.crop.1.saturating_add(self.crop.3)),
         )
     }
 
@@ -536,10 +552,22 @@ impl Dpb {
         self.memory_budget_bytes
     }
 
-    /// Total bytes retained by pictures currently held in the DPB.
+    /// Total bytes retained by pictures currently held in the DPB (both
+    /// reference slots and unpopped frames waiting in `output_queue`).
     #[must_use]
     pub fn retained_bytes(&self) -> usize {
-        self.slots.iter().map(|s| s.pic.byte_footprint()).sum()
+        let mut total: usize = self
+            .slots
+            .iter()
+            .map(|s| s.pic.byte_footprint())
+            .fold(0, usize::saturating_add);
+        for frame in &self.output_queue {
+            let ptr = Arc::as_ptr(&frame.picture);
+            if !self.slots.iter().any(|s| Arc::as_ptr(&s.pic) == ptr) {
+                total = total.saturating_add(frame.picture.byte_footprint());
+            }
+        }
+        total
     }
 
     /// All currently held DPB slots.
@@ -613,6 +641,9 @@ impl Dpb {
     /// Finds a reference picture matching `poc_lsb` modulo `max_poc_lsb`.
     #[must_use]
     pub fn find_lt_by_lsb(&self, poc_lsb: i32, max_poc_lsb: i32) -> Option<Arc<Picture>> {
+        if max_poc_lsb <= 0 {
+            return None;
+        }
         self.slots
             .iter()
             .find(|s| {
@@ -665,7 +696,9 @@ impl Dpb {
             .map_err(|_| DecodeError::Allocation("DPB picture list"))?;
         self.slots.push(slot);
 
-        let max_dpb = (max_dec_pic_buffering_minus1 + 1).min(MAX_DPB_PICTURES);
+        let max_dpb = max_dec_pic_buffering_minus1
+            .saturating_add(1)
+            .min(MAX_DPB_PICTURES);
         while self.pending_output_count() > max_num_reorder_pics || self.slots.len() > max_dpb {
             if !self.bump_lowest_poc() {
                 break;

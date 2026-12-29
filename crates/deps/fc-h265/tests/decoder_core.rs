@@ -294,4 +294,133 @@ fn hostile_and_truncated_inputs_fail_cleanly() {
         Picture::try_new(16, 16, (0, 0, 0, 0), 1, 12, 12, 16, 0, None),
         Err(DecodeError::Unsupported(_))
     ));
+    assert!(matches!(
+        Picture::try_new(0, 16, (0, 0, 0, 0), 1, 8, 8, 16, 0, None),
+        Err(DecodeError::Invalid(_))
+    ));
+    assert!(matches!(
+        Picture::try_new(16, 16, (8, 0, 8, 0), 1, 8, 8, 16, 0, None),
+        Err(DecodeError::Invalid(_))
+    ));
+    let dpb = Dpb::new();
+    assert!(dpb.find_lt_by_lsb(0, 0).is_none());
+    assert!(dpb.find_lt_by_lsb(0, -16).is_none());
+}
+
+#[test]
+fn dpb_retained_bytes_charges_evicted_output_queue_frames() -> DecodeResult<()> {
+    let mut dpb = Dpb::new();
+    let pic = Picture::try_new(16, 16, (0, 0, 0, 0), 1, 8, 8, 16, 0, Some(0))?;
+    let pic_bytes = pic.byte_footprint();
+    dpb.insert_and_bump(pic, false, 0, 4)?;
+    // Frame was bumped to output_queue and evicted from slots, yet stays live.
+    assert!(dpb.slots().is_empty());
+    assert_eq!(dpb.retained_bytes(), pic_bytes);
+    assert!(dpb.pop_frame().is_some());
+    assert_eq!(dpb.retained_bytes(), 0);
+    Ok(())
+}
+
+#[test]
+fn cabac_align_for_pcm_skips_terminated_state_bytes() -> DecodeResult<()> {
+    let mut dec = CabacDecoder::new(&[0xFE, 0x00, 0xAA, 0xBB])?;
+    assert_eq!(dec.decode_terminate()?, 1);
+    assert_eq!(dec.align_for_pcm(), 2);
+    Ok(())
+}
+
+#[test]
+fn poc_reserved_non_ref_and_dependent_pps_mismatch() -> DecodeResult<()> {
+    let (poc, lsb, msb) = derive_poc(NalUnitType::Other(10), 0, 6, 4, 2, 16, false);
+    assert_eq!(poc, 22);
+    assert_eq!((lsb, msb), (2, 16));
+
+    // Minimal SPS/PPS to reject mismatched dependent-slice pps_id.
+    let sps = Sps {
+        pic_size_in_ctbs: 4,
+        ..Sps::default()
+    };
+    let pps = Pps {
+        id: 1,
+        dependent_slice_segments_enabled: true,
+        ..Pps::default()
+    };
+    let prev = fc_h265::dec::SliceHeader {
+        pps_id: 0,
+        ..fc_h265::dec::SliceHeader::default()
+    };
+    // first_slice=0, pps_id=ue(1)=010, dependent=1, slice_addr(2 bits)=01, pad=0 -> 0010_1010 = 0x2A
+    let nh = NalHeader::parse(&[0x02, 0x01])?;
+    assert_eq!(
+        parse_slice_header(&[0x2A], nh, &sps, &pps, Some(&prev))
+            .err()
+            .map(|e| e.reason()),
+        Some("dependent slice pps_id differs from preceding independent slice")
+    );
+    Ok(())
+}
+
+#[test]
+fn long_term_msb_cycle_accumulates_across_absent_entry() -> DecodeResult<()> {
+    let mut dpb = Dpb::new();
+    let sps = Sps {
+        pic_size_in_ctbs: 4,
+        log2_max_poc_lsb: 4,
+        long_term_ref_pics_present: true,
+        qp_bd_offset_y: 0,
+        st_rps: vec![fc_h265::ps::ShortTermRps::default()],
+        ..Sps::default()
+    };
+    let pps = Pps {
+        id: 0,
+        init_qp: 26,
+        ..Pps::default()
+    };
+    // Build slice header bits for TRAIL_R (non-IDR, non-IRAP), slice_type=I:
+    // first_slice=1, pps_id=ue(0)=1, slice_type=ue(2)=011, poc_lsb(4)=0000,
+    // st_rps_sps_flag=1 (1 entry -> 0 bits),
+    // num_lt_pics=ue(3)=00100,
+    // entry 0: lsb(4)=0000, used=1, delta_present=1, delta=ue(2)=011
+    // entry 1: lsb(4)=0001, used=1, delta_present=0
+    // entry 2: lsb(4)=0010, used=1, delta_present=1, delta=ue(1)=010
+    // slice_qp_delta=se(0)=1, byte_alignment=1...
+    let bits = concat!(
+        "1", "1", "011", "0000", "1", "00100", "0000", "1", "1", "011", "0001", "1", "0", "0010",
+        "1", "1", "010", "1", "1"
+    );
+    let mut rbsp = Vec::new();
+    let mut cur = 0_u8;
+    let mut n = 0_u8;
+    for ch in bits.bytes() {
+        cur = (cur << 1) | u8::from(ch == b'1');
+        n += 1;
+        if n == 8 {
+            rbsp.push(cur);
+            cur = 0;
+            n = 0;
+        }
+    }
+    if n > 0 {
+        rbsp.push(cur << (8 - n));
+    }
+    let nh = NalHeader::parse(&[0x02, 0x01])?;
+    let mut sh = parse_slice_header(&rbsp, nh, &sps, &pps, None)?;
+    assert_eq!(sh.lt_refs.len(), 3);
+    assert_eq!(sh.lt_refs[0].delta_poc_msb_cycle, 2);
+    assert_eq!(sh.lt_refs[1].delta_poc_msb_cycle, 2);
+    assert_eq!(sh.lt_refs[2].delta_poc_msb_cycle, 3);
+    sh.poc = 64;
+    let rps = apply_rps(&sh, &sps, &mut dpb);
+    assert_eq!(rps.lt_curr, vec![32, 1, 18]);
+
+    // Max-cycle entry must wrap cleanly without debug overflow or silent zeroing.
+    sh.lt_refs = vec![fc_h265::dec::slice::LongTermRefEntry {
+        poc_lsb: 0,
+        used_by_curr_pic: true,
+        delta_poc_msb_present: true,
+        delta_poc_msb_cycle: 1_u32 << 28,
+    }];
+    let wrapped = apply_rps(&sh, &sps, &mut dpb);
+    assert_eq!(wrapped.lt_curr, vec![64]);
+    Ok(())
 }

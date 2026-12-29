@@ -279,24 +279,16 @@ impl<'a> CabacDecoder<'a> {
     }
 
     /// Aligns the raw bitstream cursor for `pcm_sample` (§9.3.4.3.5) and
-    /// returns the byte-aligned slice starting right after `pcm_alignment_zero_bit`.
-    ///
-    /// Because `offset` prefetched `bits_prefetched` bits ahead of the exact
-    /// arithmetic termination point, rewind by `bits_prefetched / 8` whole
-    /// bytes before consuming raw PCM samples (and re-init afterwards).
+    /// returns the byte offset immediately after the pulled CABAC state and
+    /// `pcm_alignment_zero_bit` padding (to be cross-checked against a real
+    /// libx265 `--pcm` bitstream when I-slice PCM decoding lands in PR 2/4).
     #[must_use]
     pub fn align_for_pcm(&self) -> usize {
-        // Total bits pulled from `self.data` minus `self.bits_left` = bits
-        // pulled into the arithmetic coder; 9 of those bits remain unconsumed
-        // inside `offset` (actually wait: `pcm_flag == 1` just consumed the
-        // termination range without shifting out the 9-bit lookahead).
         let pulled_bits = self
             .byte_pos
             .saturating_mul(8)
             .saturating_sub(usize::from(self.bits_left));
-        let exact_bits = pulled_bits.saturating_sub(9);
-        // Round up to the next byte boundary (pcm_alignment_zero_bit fills).
-        exact_bits.div_ceil(8).min(self.data.len())
+        pulled_bits.div_ceil(8).min(self.data.len())
     }
 
     /// Restarts the arithmetic coder at byte offset `byte_offset` (used after
