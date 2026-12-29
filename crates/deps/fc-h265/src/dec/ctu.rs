@@ -263,12 +263,7 @@ impl Decoder {
             }
 
             let mut sh = parse_slice_header(rbsp, nh, &active_sps, &pic_pps, None)?;
-            if sh.slice_type != SliceType::I {
-                return Err(DecodeError::Unsupported("inter slices land in PR 3/4"));
-            }
-            if sh.slice_sao_luma || sh.slice_sao_chroma {
-                return Err(DecodeError::Unsupported("SAO lands in PR 3/4"));
-            }
+            validate_slice_supported(&sh)?;
 
             let no_rasl =
                 nh.nal_unit_type.is_idr() || nh.nal_unit_type.is_bla() || !self.first_pic_decoded;
@@ -378,12 +373,7 @@ impl Decoder {
                     &pending.pps,
                     Some(&pending.prev_header),
                 )?;
-                if sh.slice_type != SliceType::I {
-                    return Err(DecodeError::Unsupported("inter slices land in PR 3/4"));
-                }
-                if sh.slice_sao_luma || sh.slice_sao_chroma {
-                    return Err(DecodeError::Unsupported("SAO lands in PR 3/4"));
-                }
+                validate_slice_supported(&sh)?;
                 sh.poc = pending.prev_header.poc;
                 if !sh.dependent_slice_segment {
                     pending.curr_slice_id = sh.slice_segment_address;
@@ -620,6 +610,18 @@ impl Decoder {
         if !end_of_slice {
             return Err(DecodeError::Truncated("missing end_of_slice_segment_flag"));
         }
+        if let Some(cursor) = ep_cursor.as_mut() {
+            for &raw_len in sh
+                .entry_point_offsets
+                .iter()
+                .skip(breaks_seen.saturating_add(1))
+            {
+                cursor.advance(raw_len)?;
+            }
+        }
+        if breaks_seen != sh.entry_point_offsets.len() {
+            return Err(DecodeError::Invalid("entry_point_offsets count mismatch"));
+        }
         pending.saved_ctxs = Some(ctxs);
         pending.last_qp_y = slice_state.qp_y;
         pending.last_qp_y_prev = slice_state.qp_y_prev;
@@ -632,6 +634,21 @@ impl Decoder {
         }
         Ok(())
     }
+}
+
+fn validate_slice_supported(sh: &SliceHeader) -> DecodeResult<()> {
+    if sh.slice_type != SliceType::I {
+        return Err(DecodeError::Unsupported("inter slices land in PR 3/4"));
+    }
+    if sh.slice_sao_luma || sh.slice_sao_chroma {
+        return Err(DecodeError::Unsupported("SAO lands in PR 3/4"));
+    }
+    if sh.cu_chroma_qp_offset_enabled {
+        return Err(DecodeError::Unsupported(
+            "CU chroma QP offsets are not supported",
+        ));
+    }
+    Ok(())
 }
 
 fn wpp_top_right_available(
@@ -1449,9 +1466,22 @@ fn predict_qpy(pic: &Picture, x_qg: usize, y_qg: usize, ctb_size: usize, qp_y_pr
 
 #[cfg(test)]
 mod tests {
-    use super::{Decoder, EntryPointCursor};
+    use super::{Decoder, EntryPointCursor, validate_slice_supported};
     use crate::dec::DecodeError;
+    use crate::dec::slice::SliceHeader;
     use crate::nal::annex_b_nalus;
+
+    #[test]
+    fn rejects_cu_chroma_qp_offset_slices() {
+        let sh = SliceHeader {
+            cu_chroma_qp_offset_enabled: true,
+            ..SliceHeader::default()
+        };
+        assert!(matches!(
+            validate_slice_supported(&sh),
+            Err(DecodeError::Unsupported(_))
+        ));
+    }
 
     #[test]
     fn entry_point_offsets_skip_emulation_prevention_bytes() -> crate::dec::DecodeResult<()> {
