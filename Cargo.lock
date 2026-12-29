@@ -291,6 +291,7 @@ dependencies = [
  "fc-jpeg-dec",
  "fc-jpeg-enc",
  "fc-jxl-dec",
+ "fc-jxl-enc",
  "fc-mp3",
  "fc-ogg",
  "fc-opus",
@@ -303,7 +304,6 @@ dependencies = [
  "fc-webp",
  "fc-yuv",
  "heifer",
- "jixel",
  "jxl-encoder",
  "nvidia-video-codec-sdk",
  "rav1d-safe 0.6.0",
@@ -598,15 +598,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6e44b0a4eaa4c82f441d50a963f2d5f05a787240aeee097597033e72accfd22f"
 
 [[package]]
-name = "jixel"
-version = "0.5.14"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a4ddb768b49088581cf9ed75c123754391b1df5d0edd1fac43f38e53459205d6"
-dependencies = [
- "msssim-lite",
-]
-
-[[package]]
 name = "jobserver"
 version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -742,12 +733,6 @@ name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
-
-[[package]]
-name = "msssim-lite"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8d263eaaf8ffe950431edabf34ca3fdf9739f72c026b7fe5f6fb16ba75329d25"
 
 [[package]]
 name = "nasm-rs"

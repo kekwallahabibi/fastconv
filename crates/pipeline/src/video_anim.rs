@@ -3430,7 +3430,7 @@ fn spawn_animation_workers<'scope>(
 }
 
 /// Butteraugli distance used for lossy animated JXL, matching the curve the
-/// still-image path uses via `jixel::distance_from_quality` in `cpu.rs`.
+/// still-image path uses via `fc_jxl_enc::distance_from_quality` in `cpu.rs`.
 /// Quality 100 is never passed here: the caller selects `JxlLosslessConfig`.
 #[cfg(feature = "img-jxl")]
 fn jxl_animation_distance(quality: u8) -> f32 {

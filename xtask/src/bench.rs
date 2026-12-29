@@ -634,7 +634,7 @@ fn run_png_to_jxl_contenders(
         &create_h2h_dir(h2h_tmp, "ffmpeg_png_to_jxl")?,
         ImageOutputFormat::Jxl,
         PNG_TO_LOSSY_POLICY,
-        // jixel maps --quality 80 to Butteraugli distance 1.9.
+        // fc-jxl-enc maps --quality 80 to Butteraugli distance 1.9.
         &["-c:v", "libjxl", "-distance", "1.9"],
     )?;
     Ok((fastconv, ffmpeg))
