@@ -108,7 +108,7 @@ fn encode_modular_animation(
     size: SizeHeader,
     meta: &ImageMetadata,
 ) -> Result<Vec<u8>> {
-    let mut out = BitWriter::new(config.max_output_bytes);
+    let mut out = BitWriter::new(config.max_output_bytes.min(config.max_working_bytes));
     write_file_header(size, meta, &mut out)?;
     out.check()?;
     for (idx, frame) in frames.iter().enumerate() {

@@ -1588,12 +1588,16 @@ pub(crate) fn write_vardct_frame(
     budget.clamp_bw(out, config.max_output_bytes, *out_charged);
     write_toc(out, &sizes)?;
     budget.sync_bw(out, out_charged, "output bitstream")?;
+    let sections_cap = sections
+        .capacity()
+        .saturating_mul(std::mem::size_of::<Vec<u8>>());
     for sec in sections {
         budget.clamp_bw(out, config.max_output_bytes, *out_charged);
         out.append_aligned_bytes(&sec);
         budget.sync_bw(out, out_charged, "output bitstream")?;
         budget.release_vec(sec);
     }
+    budget.release(sections_cap);
     budget.release_vec(sizes);
     out.check()?;
     Ok(())
