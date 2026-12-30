@@ -62,11 +62,7 @@ pub fn parse_sao_ctb(
                 .grid4_idx((ctb_col - 1) * ctb_size, ctb_row * ctb_size)
                 .is_some_and(|i| pic.deblock[i].slice_addr == slice_id)
     };
-    let merge_left = if left_avail {
-        cabac.decode_bin(&mut ctxs.models[ctx::SAO_MERGE_FLAG])? != 0
-    } else {
-        false
-    };
+    let merge_left = left_avail && cabac.decode_bin(&mut ctxs.models[ctx::SAO_MERGE_FLAG])? != 0;
     if merge_left {
         pic.sao[ctb_rs] = pic.sao[ctb_rs - 1];
         return Ok(());
@@ -79,11 +75,7 @@ pub fn parse_sao_ctb(
                 .grid4_idx(ctb_col * ctb_size, (ctb_row - 1) * ctb_size)
                 .is_some_and(|i| pic.deblock[i].slice_addr == slice_id)
     };
-    let merge_up = if up_avail {
-        cabac.decode_bin(&mut ctxs.models[ctx::SAO_MERGE_FLAG])? != 0
-    } else {
-        false
-    };
+    let merge_up = up_avail && cabac.decode_bin(&mut ctxs.models[ctx::SAO_MERGE_FLAG])? != 0;
     if merge_up {
         pic.sao[ctb_rs] = pic.sao[ctb_rs - pic.ctb_w];
         return Ok(());

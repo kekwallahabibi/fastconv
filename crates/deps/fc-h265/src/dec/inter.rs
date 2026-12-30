@@ -164,16 +164,8 @@ pub fn decode_inter_part_mode(
 pub fn decode_mvd(cabac: &mut CabacDecoder<'_>, ctxs: &mut CabacContexts) -> DecodeResult<Mv> {
     let gt0_x = cabac.decode_bin(&mut ctxs.models[ctx::ABS_MVD_GREATER0])? != 0;
     let gt0_y = cabac.decode_bin(&mut ctxs.models[ctx::ABS_MVD_GREATER0])? != 0;
-    let gt1_x = if gt0_x {
-        cabac.decode_bin(&mut ctxs.models[ctx::ABS_MVD_GREATER1])? != 0
-    } else {
-        false
-    };
-    let gt1_y = if gt0_y {
-        cabac.decode_bin(&mut ctxs.models[ctx::ABS_MVD_GREATER1])? != 0
-    } else {
-        false
-    };
+    let gt1_x = gt0_x && cabac.decode_bin(&mut ctxs.models[ctx::ABS_MVD_GREATER1])? != 0;
+    let gt1_y = gt0_y && cabac.decode_bin(&mut ctxs.models[ctx::ABS_MVD_GREATER1])? != 0;
     let x = decode_mvd_comp(cabac, gt0_x, gt1_x)?;
     let y = decode_mvd_comp(cabac, gt0_y, gt1_y)?;
     Ok(Mv { x, y })

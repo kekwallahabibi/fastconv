@@ -333,12 +333,16 @@ impl Decoder {
             let ref_list_bytes = ref_lists
                 .byte_footprint()
                 .ok_or(DecodeError::Overflow("ref_lists bytes overflow"))?;
+            let rps_bytes = rps
+                .byte_footprint()
+                .ok_or(DecodeError::Overflow("rps bytes overflow"))?;
             let side_bytes = depth_bytes
                 .checked_mul(2)
                 .and_then(|v| v.checked_add(sao_scratch_bytes))
                 .and_then(|v| v.checked_add(inter_scratch_bytes))
                 .and_then(|v| v.checked_add(init_slice_filter_bytes))
                 .and_then(|v| v.checked_add(ref_list_bytes))
+                .and_then(|v| v.checked_add(rps_bytes))
                 .ok_or(DecodeError::Overflow("CU side grid overflow"))?;
             let est_pic =
                 Picture::estimate_bytes(width, height, active_sps.chroma_format_idc, ctb_size)?;
@@ -790,6 +794,10 @@ fn pending_bytes(
         .ref_lists
         .byte_footprint()
         .ok_or(DecodeError::Overflow("ref_lists bytes overflow"))?;
+    let rps_bytes = pending
+        .rps
+        .byte_footprint()
+        .ok_or(DecodeError::Overflow("rps bytes overflow"))?;
     pending
         .pic
         .byte_footprint()
@@ -801,6 +809,7 @@ fn pending_bytes(
         .and_then(|v| v.checked_add(filter_bytes))
         .and_then(|v| v.checked_add(extra_old_filter_bytes))
         .and_then(|v| v.checked_add(cur_ref_bytes))
+        .and_then(|v| v.checked_add(rps_bytes))
         .and_then(|v| v.checked_add(extra_new_ref_bytes))
         .ok_or(DecodeError::Overflow("pending picture bytes overflow"))
 }
@@ -1064,11 +1073,8 @@ fn decode_coding_unit(
     cqt_depth: u8,
 ) -> DecodeResult<()> {
     let cb_size = 1_usize << log2_cb_size;
-    let transquant_bypass = if pps.transquant_bypass_enabled {
-        cabac.decode_bin(&mut ctxs.models[ctx::CU_TRANSQUANT_BYPASS_FLAG])? != 0
-    } else {
-        false
-    };
+    let transquant_bypass = pps.transquant_bypass_enabled
+        && cabac.decode_bin(&mut ctxs.models[ctx::CU_TRANSQUANT_BYPASS_FLAG])? != 0;
 
     if sh.slice_type != SliceType::I {
         let left_skip = x0 > 0
@@ -1485,11 +1491,8 @@ fn decode_intra_cu(
             }
         }
     }
-    let is_nxn = if log2_cb_size == sps.log2_min_cb_size {
-        cabac.decode_bin(&mut ctxs.models[ctx::PART_MODE])? == 0
-    } else {
-        false
-    };
+    let is_nxn = log2_cb_size == sps.log2_min_cb_size
+        && cabac.decode_bin(&mut ctxs.models[ctx::PART_MODE])? == 0;
 
     let qg_log2 = sps.log2_ctb_size.saturating_sub(pps.diff_cu_qp_delta_depth);
     let at_qg_boundary =

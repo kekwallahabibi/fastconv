@@ -88,8 +88,6 @@ fc-vorbis = { path = "crates/deps/fc-vorbis" }
 fc-deflate = { path = "crates/deps/fc-deflate" }
 fc-opus = { path = "crates/deps/fc-opus" }
 fc-resample = { path = "crates/deps/fc-resample" }
-# Pure-Rust video codecs for native transcoding (no C/FFI, AGPL-compatible licenses).
-rusty_h265 = "0.8.0"
 # Direct AVIF pipeline: fc-avif-mux (workspace) writes ISOBMFF boxes and
 # fc-av1-enc (workspace) encodes AV1 frames without NASM.
 fc-av1-enc = { path = "crates/deps/fc-av1-enc" }
@@ -152,8 +150,6 @@ opt-level = 3
 [profile.release-mobile.package.heifer-hevc-dec]
 opt-level = 3
 [profile.release-mobile.package.heifer-hevc-enc]
-opt-level = 3
-[profile.release-mobile.package.rusty_h265]
 opt-level = 3
 [profile.release-mobile.package.fc-vp9]
 opt-level = 3
@@ -267,16 +263,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fc-tiff]
-opt-level = 3
-
-
-
-
-
-[profile.dev.package.rusty_h265]
-opt-level = 3
-
-[profile.dev.package.rusty_h265-accel]
 opt-level = 3
 
 [profile.dev.package.fc-vp9]

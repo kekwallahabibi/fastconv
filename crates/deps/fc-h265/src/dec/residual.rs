@@ -116,16 +116,8 @@ pub fn decode_residual_coding(
             0_u8
         };
         let (xs, ys) = subblock_coords(scan_idx, sb_log2, i);
-        let csbf_right = if xs + 1 < sb_side {
-            coded_sb[ys * sb_side + xs + 1]
-        } else {
-            false
-        };
-        let csbf_below = if ys + 1 < sb_side {
-            coded_sb[(ys + 1) * sb_side + xs]
-        } else {
-            false
-        };
+        let csbf_right = xs + 1 < sb_side && coded_sb[ys * sb_side + xs + 1];
+        let csbf_below = ys + 1 < sb_side && coded_sb[(ys + 1) * sb_side + xs];
         let mut infer_dc_sig = false;
         let sb_coded = if i < last_sb_idx && i > 0 {
             let csbf_ctx = usize::from(csbf_right || csbf_below);

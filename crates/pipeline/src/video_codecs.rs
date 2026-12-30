@@ -33,12 +33,12 @@ use fastconv_domain::{VideoEncodeMode, VideoRateControl};
 use fc_av1_dec::managed::{Decoder as Av1Decoder, PixelLayout, Planes as Av1Planes};
 #[cfg(feature = "video-cpu-h264-dec")]
 use fc_h264::{Decoder as H264Decoder, YuvFrame as H264YuvFrame};
+#[cfg(feature = "video-cpu-h265-dec")]
+use fc_h265::dec::{DecodeError as HevcError, Decoder as HevcDecoder, Frame as HevcFrame};
 use fc_jpeg_dec::{ColorSpace, DecoderOptions, JpegDecoder};
 #[cfg(feature = "video-cpu-vp9-dec")]
 use fc_vp9::{DecodedFrame as Vp9DecodedFrame, Error as Vp9Error, Vp9Decoder};
 use fc_yuv::{YuvRange as SimdYuvRange, YuvStandardMatrix};
-#[cfg(feature = "video-cpu-h265-dec")]
-use rusty_h265::Decoder as HevcDecoder;
 
 use crate::PipelineError;
 #[cfg(test)]
@@ -509,7 +509,7 @@ fn h264_frame(frame: H264YuvFrame, pts_us: i64, duration_us: u64) -> Yuv420Frame
 
 #[cfg(all(test, feature = "video-cpu-h265-dec"))]
 fn hevc_frame(
-    frame: &rusty_h265::Frame,
+    frame: &HevcFrame,
     pts_us: i64,
     duration_us: u64,
     path: &Path,
@@ -523,7 +523,7 @@ fn hevc_frame(
         ));
     }
     let (cw, ch) = (width / 2, height / 2);
-    let picture = &frame.picture;
+    let picture = frame.picture();
     let (crop_x, crop_y) = (picture.crop.0, picture.crop.1);
     if picture.chroma_format_idc != 1 {
         return Err(decode_error(
@@ -598,7 +598,7 @@ fn hevc_pts_to_packet(packets: &[ContainerPacket]) -> HashMap<i64, usize> {
 /// falling back to the access unit being pushed (or the next expected
 /// presentation time while flushing) only when the picture has none.
 #[cfg(feature = "video-cpu-h265-dec")]
-fn hevc_picture_pts(frame: &rusty_h265::Frame, fallback: i64) -> i64 {
+fn hevc_picture_pts(frame: &HevcFrame, fallback: i64) -> i64 {
     frame.pts.unwrap_or(fallback)
 }
 
@@ -957,7 +957,7 @@ pub(crate) fn decode_video_track(
                                 hevc_picture_duration(pts, packets, &mapping, fallback_dur);
                             frames.push(hevc_frame(&frame, pts, duration, path)?);
                         }
-                        Err(rusty_h265::Error::Again | rusty_h265::Error::Eof) => break,
+                        Err(HevcError::Again | HevcError::Eof) => break,
                         Err(err) => {
                             return Err(decode_error(path, format!("HEVC drain failed: {err}")));
                         }
@@ -976,7 +976,7 @@ pub(crate) fn decode_video_track(
                         let duration = hevc_picture_duration(pts, packets, &mapping, fallback_dur);
                         frames.push(hevc_frame(&frame, pts, duration, path)?);
                     }
-                    Err(rusty_h265::Error::Again | rusty_h265::Error::Eof) => break,
+                    Err(HevcError::Again | HevcError::Eof) => break,
                     Err(err) => {
                         return Err(decode_error(path, format!("HEVC flush failed: {err}")));
                     }
@@ -1160,7 +1160,10 @@ mod streaming {
     #[cfg(feature = "video-cpu-h264-dec")]
     use super::{H264Decoder, H264YuvFrame};
     #[cfg(feature = "video-cpu-h265-dec")]
-    use super::{HevcDecoder, hevc_picture_duration, hevc_picture_pts, hevc_pts_to_packet};
+    use super::{
+        HevcDecoder, HevcError, HevcFrame, hevc_picture_duration, hevc_picture_pts,
+        hevc_pts_to_packet,
+    };
     #[cfg(feature = "video-cpu-vp9-dec")]
     use super::{Vp9DecodedFrame, Vp9Decoder, Vp9Error};
 
@@ -1632,7 +1635,7 @@ mod streaming {
     #[cfg(feature = "video-cpu-h265-dec")]
     fn emit_hevc_frame<F>(
         path: &Path,
-        frame: &rusty_h265::Frame,
+        frame: &HevcFrame,
         pts_us: i64,
         duration_us: u64,
         on_frame: &mut F,
@@ -1651,7 +1654,7 @@ mod streaming {
                 format!("HEVC decoded odd or zero dimensions: {width}x{height}"),
             ));
         }
-        let picture = &frame.picture;
+        let picture = frame.picture();
         let (crop_x, crop_y) = (picture.crop.0, picture.crop.1);
         if picture.chroma_format_idc != 1 {
             return Err(decode_error(
@@ -1973,6 +1976,11 @@ mod streaming {
         ) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let mut decoder = HevcDecoder::new();
+        // Cap DPB pictures, tile grids, and slice scratch against the
+        // streaming byte budget instead of the decoder's 1 GiB default.
+        let budget_bytes =
+            usize::try_from(super::STREAMING_VIDEO_MEMORY_CAP_BYTES).unwrap_or(usize::MAX);
+        decoder.set_memory_budget_bytes(budget_bytes);
         let mapping = hevc_pts_to_packet(packets);
         let fallback_dur = median_duration(packets);
         let mut last_pts_dur: Option<(i64, u64)> = None;
@@ -1990,7 +1998,7 @@ mod streaming {
                         emit_hevc_frame(path, &frame, pts, duration, on_frame)?;
                         last_pts_dur = Some((pts, duration));
                     }
-                    Err(rusty_h265::Error::Again | rusty_h265::Error::Eof) => break,
+                    Err(HevcError::Again | HevcError::Eof) => break,
                     Err(err) => {
                         return Err(decode_error(path, format!("HEVC drain failed: {err}")));
                     }
@@ -2009,7 +2017,7 @@ mod streaming {
                     emit_hevc_frame(path, &frame, pts, duration, on_frame)?;
                     last_pts_dur = Some((pts, duration));
                 }
-                Err(rusty_h265::Error::Again | rusty_h265::Error::Eof) => break,
+                Err(HevcError::Again | HevcError::Eof) => break,
                 Err(err) => return Err(decode_error(path, format!("HEVC flush failed: {err}"))),
             }
         }
@@ -3239,7 +3247,7 @@ mod tests {
 
     #[cfg(feature = "video-cpu-h265-dec")]
     #[test]
-    fn hevc_reordered_b_frame_uses_its_own_timestamp_and_duration() {
+    fn hevc_reordered_b_frame_uses_its_own_timestamp_and_duration() -> Result<(), HevcError> {
         let packet = |pts: i64, duration: u64| ContainerPacket {
             track: 0,
             pts,
@@ -3256,13 +3264,19 @@ mod tests {
             packet(40_000, 33_333),
         ];
         let mapping = hevc_pts_to_packet(&packets);
-        let mut frame = rusty_h265::Frame {
-            picture: std::sync::Arc::new(rusty_h265::Picture::new(16, 16, 1, 8, 8)),
-            poc: 2,
-            pts: Some(40_000),
+        let sps = fc_h265::ps::Sps {
             width: 16,
             height: 16,
+            ctb_size: 16,
+            log2_ctb_size: 4,
+            log2_min_cb_size: 3,
+            chroma_format_idc: 1,
+            bit_depth_luma: 8,
+            bit_depth_chroma: 8,
+            ..fc_h265::ps::Sps::default()
         };
+        let pic = fc_h265::dec::Picture::try_new_from_sps(&sps, 2, Some(40_000))?;
+        let mut frame = HevcFrame::from_picture(std::sync::Arc::new(pic));
         let pts = hevc_picture_pts(&frame, 80_000);
         assert_eq!(pts, 40_000);
         assert_eq!(
@@ -3278,6 +3292,7 @@ mod tests {
             hevc_picture_duration(flushed, &packets, &mapping, 40_000),
             40_000
         );
+        Ok(())
     }
 
     #[cfg(not(feature = "nvenc"))]
