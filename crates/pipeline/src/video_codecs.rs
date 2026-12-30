@@ -1976,6 +1976,11 @@ mod streaming {
         ) -> Result<(), PipelineError>,
     ) -> Result<(), PipelineError> {
         let mut decoder = HevcDecoder::new();
+        // Cap DPB pictures, tile grids, and slice scratch against the
+        // streaming byte budget instead of the decoder's 1 GiB default.
+        let budget_bytes =
+            usize::try_from(super::STREAMING_VIDEO_MEMORY_CAP_BYTES).unwrap_or(usize::MAX);
+        decoder.set_memory_budget_bytes(budget_bytes);
         let mapping = hevc_pts_to_packet(packets);
         let fallback_dur = median_duration(packets);
         let mut last_pts_dur: Option<(i64, u64)> = None;
