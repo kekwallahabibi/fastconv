@@ -1712,13 +1712,10 @@ pub(crate) fn decode_avif_slice_into(
     let has_alpha = parser
         .has_alpha_item()
         .map_err(|err| avif_decode_error(source, format!("invalid AVIF alpha item: {err}")))?;
-    let premultiplied = if has_alpha {
-        parser
+    let premultiplied = has_alpha
+        && parser
             .premultiplied_alpha()
-            .map_err(|err| avif_decode_error(source, format!("invalid AVIF prem ref: {err}")))?
-    } else {
-        false
-    };
+            .map_err(|err| avif_decode_error(source, format!("invalid AVIF prem ref: {err}")))?;
     let (format, channels) = if has_alpha {
         (DecodedPixelFormat::Rgba8, 4_usize)
     } else {
