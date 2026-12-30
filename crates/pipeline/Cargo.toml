@@ -18,7 +18,7 @@ img-pnm = []
 img-tiff = ["dep:fc-tiff"]
 img-qoi = []
 img-jxl = ["dep:fc-jxl-dec", "dep:fc-jxl-enc"]
-img-avif-dec = ["dep:zenavif", "dep:fc-avif-parse", "dep:fc-av1-dec"]
+img-avif-dec = ["dep:fc-avif-parse", "dep:fc-av1-dec"]
 img-avif-enc = ["dep:fc-avif-mux", "dep:fc-av1-enc"]
 img-avif = ["img-avif-dec", "img-avif-enc"]
 img-heic-dec = ["dep:heifer"]
@@ -101,7 +101,6 @@ fc-h264 = { workspace = true, optional = true }
 fc-vp9 = { workspace = true, optional = true }
 fc-tiff = { workspace = true, optional = true }
 fc-vorbis.workspace = true
-zenavif = { workspace = true, optional = true }
 fc-avif-parse = { workspace = true, optional = true }
 fc-webp.workspace = true
 fc-jpeg-dec.workspace = true

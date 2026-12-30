@@ -93,11 +93,8 @@ fc-resample = { path = "crates/deps/fc-resample" }
 fc-av1-enc = { path = "crates/deps/fc-av1-enc" }
 fc-aac = { path = "crates/deps/fc-aac" }
 fc-audio-demux = { path = "crates/deps/fc-audio-demux" }
-# AVIF decode: zenavif default features use the pure safe Rust rav1d-safe decoder
-# (AGPL-3.0-only OR LicenseRef-Imazen-Commercial). ISOBMFF/AVIF parsing is the
-# in-tree `fc-avif-parse` leaf crate above; the `zenavif` crate still pulls the
-# external `zenavif-parse` transitively until its own queue entry replaces it.
-zenavif = "0.1.6"
+# AVIF decode uses the in-tree `fc-avif-parse` container parser and
+# `fc-av1-dec` AV1 bitstream decoder (see workspace deps above).
 # `aiff`/`alac` are NOT enabled here: the `audio-aiff`/`audio-alac` features
 # in each crate turn on `fc-audio-demux/aiff` and `fc-audio-demux/alac` individually.
 fc-tiff = { path = "crates/deps/fc-tiff" }
@@ -266,9 +263,6 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fc-vp9]
-opt-level = 3
-
-[profile.dev.package.zenavif]
 opt-level = 3
 
 [profile.dev.package.fc-yuv]

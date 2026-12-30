@@ -849,6 +849,87 @@ impl<'a> AvifParser<'a> {
         Ok(meta.alpha_item_id(self.peak_limit)?.is_some())
     }
 
+    /// Whether a `prem` item reference links the primary item to its alpha
+    /// auxiliary item (straight vs premultiplied RGB).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] when the `meta` box is malformed or the alpha
+    /// classification index cannot be allocated.
+    pub fn premultiplied_alpha(&self) -> Result<bool> {
+        let meta = self.resolve_meta()?;
+        let Some(primary_id) = meta.primary_id else {
+            return Ok(false);
+        };
+        let Some(alpha_id) = meta.alpha_item_id(self.peak_limit)? else {
+            return Ok(false);
+        };
+        Ok(meta.refs.iter().any(|reference| {
+            reference.kind == *b"prem"
+                && reference.from_id == primary_id
+                && reference.to_ids.contains(&alpha_id)
+        }))
+    }
+
+    /// Grid geometry when the auxiliary alpha item is itself a `grid` item.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] when the `meta` box or alpha grid descriptor is
+    /// malformed.
+    pub fn alpha_grid_config(&self) -> Result<Option<GridConfig>> {
+        let meta = self.resolve_meta()?;
+        let Some(alpha_id) = meta.alpha_item_id(self.peak_limit)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .resolve_item_grid(&meta, alpha_id, false)?
+            .map(|(grid, _)| grid))
+    }
+
+    /// Iterates over the primary `grid` item's `dimg` tile payloads in
+    /// row-major order. Single-extent tiles borrow straight from the parser's
+    /// backing buffer; multi-extent tiles are concatenated on demand and
+    /// dropped after each step.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] when there is no primary `grid` item, its `dimg`
+    /// reference is missing or mismatched, or its lookup index exceeds the
+    /// configured peak limit.
+    pub fn grid_tiles(&self) -> Result<impl Iterator<Item = Result<Cow<'_, [u8]>>> + '_> {
+        let meta = self.resolve_meta()?;
+        let primary_id = meta
+            .primary_id
+            .ok_or_else(|| Error::invalid("no primary item in meta"))?;
+        self.build_grid_tile_iter(meta, primary_id)
+    }
+
+    /// Iterates over the auxiliary alpha `grid` item's `dimg` tile payloads in
+    /// row-major order, or returns `Ok(None)` when there is no alpha item or
+    /// the alpha item is not a `grid`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error`] when the `meta` box, alpha `grid` descriptor, or
+    /// `dimg` references are malformed, or when the lookup index exceeds the
+    /// configured peak limit.
+    pub fn alpha_grid_tiles(
+        &self,
+    ) -> Result<Option<impl Iterator<Item = Result<Cow<'_, [u8]>>> + '_>> {
+        let meta = self.resolve_meta()?;
+        let Some(alpha_id) = meta.alpha_item_id(self.peak_limit)? else {
+            return Ok(None);
+        };
+        let Some(item) = meta.item(alpha_id) else {
+            return Err(Error::invalid("alpha item has no iloc/infe record"));
+        };
+        if item.item_type != Some(*b"grid") {
+            return Ok(None);
+        }
+        self.build_grid_tile_iter(meta, alpha_id).map(Some)
+    }
+
     /// Concatenated extents of the primary still item.
     ///
     /// Grid primaries have no single coded payload here and return
@@ -910,6 +991,11 @@ impl<'a> AvifParser<'a> {
             .item(alpha_id)
             .ok_or_else(|| Error::invalid("alpha item has no iloc/infe record"))?
             .clone();
+        if item.item_type == Some(*b"grid") {
+            return Err(Error::unsupported(
+                "grid alpha item has no single data extent",
+            ));
+        }
         if item.extents.is_empty() {
             return Err(Error::invalid("alpha item has no extents"));
         }
@@ -969,6 +1055,60 @@ impl<'a> AvifParser<'a> {
         parser.validate_structure()?;
         parser.validate_caps()?;
         Ok(parser)
+    }
+}
+
+/// Lazy iterator over a `grid` item's `dimg` tiles.
+struct GridTileIter<'p, 'a> {
+    parser: &'p AvifParser<'a>,
+    meta: MetaIndex,
+    item_by_id: HashMap<u32, usize>,
+    grid_item_id: u32,
+    tile_ids: Vec<u32>,
+    retained_bytes: u64,
+    next: usize,
+}
+
+impl<'p> Iterator for GridTileIter<'p, '_> {
+    type Item = Result<Cow<'p, [u8]>>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let tile_id = *self.tile_ids.get(self.next)?;
+        self.next += 1;
+        if tile_id == self.grid_item_id {
+            self.next = self.tile_ids.len();
+            return Some(Err(Error::invalid("grid tile references itself")));
+        }
+        let Some(&idx) = self.item_by_id.get(&tile_id) else {
+            self.next = self.tile_ids.len();
+            return Some(Err(Error::invalid("grid tile item missing from meta")));
+        };
+        let item = &self.meta.items[idx];
+        if item.item_type == Some(*b"grid") {
+            self.next = self.tile_ids.len();
+            return Some(Err(Error::unsupported("nested grid tile is not supported")));
+        }
+        let tile = match item.extents.len() {
+            0 => Err(Error::invalid("grid tile has no extents")),
+            1 => self
+                .parser
+                .extent_range(item, &item.extents[0])
+                .and_then(|range| {
+                    self.parser
+                        .data
+                        .get(range)
+                        .map(Cow::Borrowed)
+                        .ok_or_else(|| Error::invalid("grid tile extent out of bounds"))
+                }),
+            _ => self
+                .parser
+                .concat_extents_with_live(item, self.retained_bytes)
+                .map(Cow::Owned),
+        };
+        if tile.is_err() {
+            self.next = self.tile_ids.len();
+        }
+        Some(tile)
     }
 }
 
@@ -1675,7 +1815,18 @@ impl AvifParser<'_> {
         let Some(primary_id) = meta.primary_id else {
             return Ok(None);
         };
-        let Some(item) = meta.item(primary_id) else {
+        Ok(self
+            .resolve_item_grid(&meta, primary_id, false)?
+            .map(|(grid, _)| grid))
+    }
+
+    fn resolve_item_grid(
+        &self,
+        meta: &MetaIndex,
+        item_id: u32,
+        require_dimg: bool,
+    ) -> Result<Option<(GridConfig, Option<usize>)>> {
+        let Some(item) = meta.item(item_id) else {
             return Ok(None);
         };
         if item.item_type != Some(*b"grid") {
@@ -1683,19 +1834,69 @@ impl AvifParser<'_> {
         }
         let payload = self.item_data_vec(item)?;
         let grid = parse_grid_payload(&payload)?;
-        if let Some(dimg) = meta
+        let expected = u64::from(grid.rows)
+            .checked_mul(u64::from(grid.cols))
+            .ok_or_else(|| Error::resource("grid tile count overflows"))?;
+        let dimg_index = meta
             .refs
             .iter()
-            .find(|reference| reference.kind == *b"dimg" && reference.from_id == primary_id)
-        {
-            let expected = u64::from(grid.rows) * u64::from(grid.cols);
+            .position(|reference| reference.kind == *b"dimg" && reference.from_id == item_id);
+        if let Some(index) = dimg_index {
+            let dimg = &meta.refs[index];
             if u64::try_from(dimg.to_ids.len()).unwrap_or(u64::MAX) != expected {
                 return Err(Error::invalid(
                     "grid dimg tile count does not match rows*cols",
                 ));
             }
+        } else if require_dimg {
+            return Err(Error::invalid("grid item has no dimg reference"));
         }
-        Ok(Some(grid))
+        Ok(Some((grid, dimg_index)))
+    }
+
+    fn build_grid_tile_iter(
+        &self,
+        meta: MetaIndex,
+        grid_item_id: u32,
+    ) -> Result<GridTileIter<'_, '_>> {
+        let Some((_grid, Some(dimg_index))) = self.resolve_item_grid(&meta, grid_item_id, true)?
+        else {
+            return Err(Error::invalid("item is not a valid grid"));
+        };
+        let tile_count = meta.refs[dimg_index].to_ids.len();
+        let mut budget = PeakBudget::new(self.peak_limit);
+        budget.charge(meta.retained_bytes, "grid meta index")?;
+        let lookup_bytes = u64::try_from(meta.items.len())
+            .unwrap_or(u64::MAX)
+            .checked_mul(16)
+            .ok_or_else(|| Error::resource("grid item index size overflow"))?;
+        budget.charge(lookup_bytes, "grid item index")?;
+        let mut item_by_id: HashMap<u32, usize> = HashMap::new();
+        item_by_id
+            .try_reserve(meta.items.len())
+            .map_err(|_| Error::resource("grid item index allocation failed"))?;
+        for (idx, item) in meta.items.iter().enumerate() {
+            item_by_id.entry(item.id).or_insert(idx);
+        }
+        let tile_id_bytes = u64::try_from(tile_count)
+            .unwrap_or(u64::MAX)
+            .checked_mul(4)
+            .ok_or_else(|| Error::resource("grid tile id list overflow"))?;
+        budget.charge(tile_id_bytes, "grid tile ids")?;
+        let mut tile_ids = Vec::new();
+        tile_ids
+            .try_reserve_exact(tile_count)
+            .map_err(|_| Error::resource("grid tile id allocation failed"))?;
+        tile_ids.extend_from_slice(&meta.refs[dimg_index].to_ids);
+        Ok(GridTileIter {
+            parser: self,
+            meta,
+            item_by_id,
+            grid_item_id,
+            tile_ids,
+            retained_bytes: budget.used,
+            next: 0,
+        })
     }
 
     fn extent_range(&self, item: &ItemInfo, extent: &Extent) -> Result<Range<usize>> {
@@ -1759,6 +1960,10 @@ impl AvifParser<'_> {
     }
 
     fn concat_extents(&self, item: &ItemInfo) -> Result<Vec<u8>> {
+        self.concat_extents_with_live(item, 0)
+    }
+
+    fn concat_extents_with_live(&self, item: &ItemInfo, extra_live: u64) -> Result<Vec<u8>> {
         let mut out: Vec<u8> = Vec::new();
         let mut total: u64 = 0;
         for extent in &item.extents {
@@ -1766,8 +1971,11 @@ impl AvifParser<'_> {
             total = total
                 .checked_add(u64::try_from(range.end - range.start).unwrap_or(u64::MAX))
                 .ok_or_else(|| Error::resource("item extents overflow the peak limit"))?;
+            let live = total
+                .checked_add(extra_live)
+                .ok_or_else(|| Error::resource("item extents overflow the peak limit"))?;
             if let Some(peak) = self.peak_limit
-                && total > peak
+                && live > peak
             {
                 return Err(Error::resource("item extents exceed the peak memory limit"));
             }

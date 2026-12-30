@@ -265,13 +265,16 @@ impl PlaneScratch {
 /// frames already hold G/B/R components and must not pass through a YUV matrix.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[cfg(feature = "img-avif-dec")]
-enum ColorConversion {
+pub(crate) enum ColorConversion {
     Gbr(SimdRange),
     Yuv(SimdRange, YuvStandardMatrix),
 }
 
 #[cfg(feature = "img-avif-dec")]
-fn color_params(matrix: Rav1dMatrix, range: Rav1dRange) -> Result<ColorConversion, PipelineError> {
+pub(crate) fn color_params(
+    matrix: Rav1dMatrix,
+    range: Rav1dRange,
+) -> Result<ColorConversion, PipelineError> {
     let path = Path::new("avif-decoder");
     if matrix == Rav1dMatrix::Identity {
         // CICP 0 requires full range and unsampled chroma; the decoder rejects
@@ -318,7 +321,7 @@ fn color_params(matrix: Rav1dMatrix, range: Rav1dRange) -> Result<ColorConversio
 }
 
 #[cfg(feature = "img-avif-dec")]
-fn downshift(value: u16, bit_depth: u8) -> u8 {
+pub(crate) fn downshift(value: u16, bit_depth: u8) -> u8 {
     let shift = bit_depth.saturating_sub(8);
     #[allow(
         clippy::cast_possible_truncation,
@@ -331,7 +334,7 @@ fn downshift(value: u16, bit_depth: u8) -> u8 {
 /// Copies a decoded 8-bit plane into strided scratch, cropping to the display
 /// dimensions and ignoring the decoder's coded padding.
 #[cfg(feature = "img-avif-dec")]
-fn fill_plane8(
+pub(crate) fn fill_plane8(
     src: &fc_av1_dec::managed::PlaneView8<'_>,
     width: usize,
     rows: usize,
@@ -351,7 +354,7 @@ fn fill_plane8(
 
 /// Copies a decoded 10/12-bit plane into strided 8-bit scratch.
 #[cfg(feature = "img-avif-dec")]
-fn fill_plane16(
+pub(crate) fn fill_plane16(
     src: &fc_av1_dec::managed::PlaneView16<'_>,
     width: usize,
     rows: usize,

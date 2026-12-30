@@ -212,3 +212,49 @@ fn decodes_intrabc_256x256_bit_exact_against_libdav1d_and_libaom() -> fc_av1_dec
     assert_eq!(fnv1a_64(&v), 0x4f94_94d3_6e1c_e7db);
     Ok(())
 }
+
+#[test]
+fn decodes_i444_64x64_chroma_tx_clamped_bit_exact_against_libdav1d_and_libaom()
+-> fc_av1_dec::Result<()> {
+    // Regression for AV1 §5.11.34 get_tx_size(): 4:4:4/4:2:2 chroma blocks
+    // with 64-sample sides must clamp transform sizes to 32 (e.g. TX_64X64 ->
+    // TX_32X32) instead of decoding a single 64x64 chroma transform block.
+    const SOLID_137X95_444_OBU: &[u8] = &[
+        0x0a, 0x09, 0x38, 0x1d, 0xa2, 0x2f, 0x36, 0x81, 0x01, 0x00, 0xc8, 0x32, 0x18, 0x11, 0x40,
+        0x00, 0x00, 0x12, 0x00, 0x00, 0x10, 0x00, 0xad, 0x38, 0x49, 0x40, 0x9b, 0xb0, 0x3a, 0x7b,
+        0xae, 0xd4, 0x2b, 0x22, 0x60, 0xa7, 0xea,
+    ];
+    let mut decoder = Decoder::new()?;
+    let frame = decoder
+        .decode(SOLID_137X95_444_OBU)?
+        .ok_or_else(|| Error::InvalidData("expected decoded 137x95 I444 frame".to_owned()))?;
+    assert_eq!((frame.width(), frame.height()), (137, 95));
+    assert_eq!(frame.pixel_layout(), PixelLayout::I444);
+    let Planes::Depth8(planes) = frame.planes() else {
+        return Err(Error::InvalidData("expected 8-bit planes".to_owned()));
+    };
+    let mut y = Vec::new();
+    for row in planes.y().rows() {
+        y.extend_from_slice(row);
+    }
+    let mut u = Vec::new();
+    for row in planes
+        .u()
+        .ok_or_else(|| Error::InvalidData("missing U plane".to_owned()))?
+        .rows()
+    {
+        u.extend_from_slice(row);
+    }
+    let mut v = Vec::new();
+    for row in planes
+        .v()
+        .ok_or_else(|| Error::InvalidData("missing V plane".to_owned()))?
+        .rows()
+    {
+        v.extend_from_slice(row);
+    }
+    assert_eq!(fnv1a_64(&y), 0x2440_841d_5889_9115);
+    assert_eq!(fnv1a_64(&u), 0xc2d5_92db_ca81_e309);
+    assert_eq!(fnv1a_64(&v), 0x7c15_3a84_d3b6_764d);
+    Ok(())
+}

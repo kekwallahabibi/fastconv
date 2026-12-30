@@ -131,8 +131,17 @@ fn avif_sequence_roundtrip() -> Result<(), PipelineError> {
         crate::isobmff_seq::read_loop_count(&bytes),
         AnimationLoop::Times(NonZeroU16::new(2).unwrap_or(NonZeroU16::MIN))
     );
-    let still = zenavif::decode(&bytes)
-        .map_err(|err| decode_error(&path, format!("primary item not decodable: {err}")))?;
+    let parser = fc_avif_parse::AvifParser::from_bytes(&bytes)
+        .map_err(|err| decode_error(&path, format!("primary item parse failed: {err}")))?;
+    let primary = parser
+        .primary_data()
+        .map_err(|err| decode_error(&path, format!("primary item data missing: {err}")))?;
+    let mut still_dec = fc_av1_dec::Decoder::new()
+        .map_err(|err| decode_error(&path, format!("AV1 decoder init failed: {err}")))?;
+    let still = still_dec
+        .decode(primary)
+        .map_err(|err| decode_error(&path, format!("primary item not decodable: {err}")))?
+        .ok_or_else(|| decode_error(&path, "primary item produced no frame"))?;
     // rav1e codes at least 16x16; `meta/ispe` declares the coded size and
     // `meta/iprp/ipco/clap` carries the display crop the decoder applies.
     assert!(still.width() >= 16 && still.height() >= 12);
@@ -186,8 +195,17 @@ fn avif_sequence_odd_dimensions_and_alpha() -> Result<(), PipelineError> {
         AnimationLoop::Infinite
     );
     // The hidden auxiliary alpha `infe` must not hide the primary still item.
-    let still = zenavif::decode(&bytes)
-        .map_err(|err| decode_error(&path, format!("primary item not decodable: {err}")))?;
+    let parser = fc_avif_parse::AvifParser::from_bytes(&bytes)
+        .map_err(|err| decode_error(&path, format!("primary item parse failed: {err}")))?;
+    let primary = parser
+        .primary_data()
+        .map_err(|err| decode_error(&path, format!("primary item data missing: {err}")))?;
+    let mut still_dec = fc_av1_dec::Decoder::new()
+        .map_err(|err| decode_error(&path, format!("AV1 decoder init failed: {err}")))?;
+    let still = still_dec
+        .decode(primary)
+        .map_err(|err| decode_error(&path, format!("primary item not decodable: {err}")))?
+        .ok_or_else(|| decode_error(&path, "primary item produced no frame"))?;
     assert!(still.width() >= 15 && still.height() >= 17);
     let mut decoded = 0_usize;
     decode_avif_frames_streaming_pixels(&path, |info, pixels| {
@@ -252,9 +270,12 @@ fn avif_three_distinct_frames() -> Result<(), PipelineError> {
         path: path.clone(),
         source,
     })?;
-    let animation = zenavif::decode_animation(&bytes)
-        .map_err(|err| decode_error(&path, format!("zenavif animation: {err}")))?;
-    assert_eq!(animation.frames.len(), 3);
+    let parser = fc_avif_parse::AvifParser::from_bytes(&bytes)
+        .map_err(|err| decode_error(&path, format!("parse animation: {err}")))?;
+    let anim = parser
+        .animation_info()
+        .ok_or_else(|| decode_error(&path, "missing animation info"))?;
+    assert_eq!(anim.frame_count, 3);
     fs::remove_file(&path).map_err(|source| PipelineError::Io { path, source })
 }
 

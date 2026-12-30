@@ -641,6 +641,148 @@ fn grid_dimg_dims() -> Result<()> {
     assert_eq!((grid.output_width, grid.output_height), (32, 16));
     assert_eq!((grid.rows, grid.cols), (1, 2));
     assert!(parser.primary_data().is_err());
+    let tiles: Vec<_> = parser.grid_tiles()?.collect::<Result<Vec<_>>>()?;
+    assert_eq!(tiles.len(), 2);
+    assert_eq!(tiles[0].as_ref(), TILE_A);
+    assert_eq!(tiles[1].as_ref(), TILE_B);
+    assert!(!parser.premultiplied_alpha()?);
+    assert!(parser.alpha_grid_config()?.is_none());
+    assert!(parser.alpha_grid_tiles()?.is_none());
+    Ok(())
+}
+
+#[test]
+fn premultiplied_alpha_via_iref_prem() -> Result<()> {
+    let header = ftyp(*b"avif");
+    let mut body = Vec::new();
+    body.extend_from_slice(&full(*b"pitm", 0, 0, &1_u16.to_be_bytes()));
+    let mut iinf_body = Vec::new();
+    iinf_body.extend_from_slice(&2_u16.to_be_bytes());
+    iinf_body.extend_from_slice(&infe_u16(1, *b"av01", false));
+    iinf_body.extend_from_slice(&infe_u16(2, *b"av01", true));
+    body.extend_from_slice(&full(*b"iinf", 0, 0, &iinf_body));
+    let mut ipco = Vec::new();
+    let mut ispe_body = Vec::new();
+    ispe_body.extend_from_slice(&16_u32.to_be_bytes());
+    ispe_body.extend_from_slice(&12_u32.to_be_bytes());
+    ipco.extend_from_slice(&full(*b"ispe", 0, 0, &ispe_body));
+    let auxc_body = Vec::from(&b"urn:mpeg:mpegB:cicp:systems:auxiliary:alpha\0"[..]);
+    ipco.extend_from_slice(&full(*b"auxC", 0, 0, &auxc_body));
+    let mut ipma_body = Vec::new();
+    ipma_body.extend_from_slice(&2_u32.to_be_bytes());
+    ipma_body.extend_from_slice(&1_u16.to_be_bytes());
+    ipma_body.push(1);
+    ipma_body.push(1);
+    ipma_body.extend_from_slice(&2_u16.to_be_bytes());
+    ipma_body.push(2);
+    ipma_body.push(1);
+    ipma_body.push(2);
+    let mut iprp = bx(*b"ipco", &ipco);
+    iprp.extend_from_slice(&full(*b"ipma", 0, 0, &ipma_body));
+    body.extend_from_slice(&bx(*b"iprp", &iprp));
+    let mut auxl = Vec::new();
+    auxl.extend_from_slice(&2_u16.to_be_bytes());
+    auxl.extend_from_slice(&1_u16.to_be_bytes());
+    auxl.extend_from_slice(&1_u16.to_be_bytes());
+    let mut prem = Vec::new();
+    prem.extend_from_slice(&1_u16.to_be_bytes());
+    prem.extend_from_slice(&1_u16.to_be_bytes());
+    prem.extend_from_slice(&2_u16.to_be_bytes());
+    let mut iref_body = bx(*b"auxl", &auxl);
+    iref_body.extend_from_slice(&bx(*b"prem", &prem));
+    body.extend_from_slice(&full(*b"iref", 0, 0, &iref_body));
+    let probe_iloc = iloc_v0(&[
+        (1, 0, COLOR_DATA.len() as u64),
+        (2, 0, ALPHA_DATA.len() as u64),
+    ]);
+    let mut probe_body = body.clone();
+    probe_body.extend_from_slice(&probe_iloc);
+    let mdat_start = (header.len() + full(*b"meta", 0, 0, &probe_body).len() + 8) as u64;
+    let iloc = iloc_v0(&[
+        (1, mdat_start, COLOR_DATA.len() as u64),
+        (
+            2,
+            mdat_start + COLOR_DATA.len() as u64,
+            ALPHA_DATA.len() as u64,
+        ),
+    ]);
+    body.extend_from_slice(&iloc);
+    let mut payload = COLOR_DATA.to_vec();
+    payload.extend_from_slice(ALPHA_DATA);
+    let mut out = header;
+    out.extend_from_slice(&full(*b"meta", 0, 0, &body));
+    out.extend_from_slice(&bx(*b"mdat", &payload));
+    let parser = AvifParser::from_bytes(&out)?;
+    assert!(parser.premultiplied_alpha()?);
+    assert_eq!(parser.alpha_data()?, Some(ALPHA_DATA));
+    Ok(())
+}
+
+#[test]
+fn grid_rejects_nested_grid_tile() -> Result<()> {
+    let header = ftyp(*b"avif");
+    let mut grid_payload = vec![0_u8, 0, 0, 0];
+    grid_payload.extend_from_slice(&16_u16.to_be_bytes());
+    grid_payload.extend_from_slice(&16_u16.to_be_bytes());
+    let mut body = Vec::new();
+    body.extend_from_slice(&full(*b"pitm", 0, 0, &1_u16.to_be_bytes()));
+    let mut iinf_body = Vec::new();
+    iinf_body.extend_from_slice(&2_u16.to_be_bytes());
+    iinf_body.extend_from_slice(&infe_u16(1, *b"grid", false));
+    iinf_body.extend_from_slice(&infe_u16(2, *b"grid", false));
+    body.extend_from_slice(&full(*b"iinf", 0, 0, &iinf_body));
+    let mut dimg = Vec::new();
+    dimg.extend_from_slice(&1_u16.to_be_bytes());
+    dimg.extend_from_slice(&1_u16.to_be_bytes());
+    dimg.extend_from_slice(&2_u16.to_be_bytes());
+    body.extend_from_slice(&full(*b"iref", 0, 0, &bx(*b"dimg", &dimg)));
+    let probe_iloc = iloc_v0(&[
+        (1, 0, grid_payload.len() as u64),
+        (2, 0, grid_payload.len() as u64),
+    ]);
+    let mut probe_body = body.clone();
+    probe_body.extend_from_slice(&probe_iloc);
+    let mdat_start = (header.len() + full(*b"meta", 0, 0, &probe_body).len() + 8) as u64;
+    let iloc = iloc_v0(&[
+        (1, mdat_start, grid_payload.len() as u64),
+        (2, mdat_start, grid_payload.len() as u64),
+    ]);
+    body.extend_from_slice(&iloc);
+    let mut out = header;
+    out.extend_from_slice(&full(*b"meta", 0, 0, &body));
+    out.extend_from_slice(&bx(*b"mdat", &grid_payload));
+    let parser = AvifParser::from_bytes(&out)?;
+    let err = parser
+        .grid_tiles()?
+        .next()
+        .ok_or_else(|| Error::invalid("expected tile item"))?;
+    assert!(err.is_err(), "nested grid tile must be rejected");
+    Ok(())
+}
+
+#[test]
+fn grid_tiles_rejects_missing_dimg() -> Result<()> {
+    let header = ftyp(*b"avif");
+    let mut grid_payload = vec![0_u8, 0, 0, 0];
+    grid_payload.extend_from_slice(&16_u16.to_be_bytes());
+    grid_payload.extend_from_slice(&16_u16.to_be_bytes());
+    let mut body = Vec::new();
+    body.extend_from_slice(&full(*b"pitm", 0, 0, &1_u16.to_be_bytes()));
+    let mut iinf_body = Vec::new();
+    iinf_body.extend_from_slice(&1_u16.to_be_bytes());
+    iinf_body.extend_from_slice(&infe_u16(1, *b"grid", false));
+    body.extend_from_slice(&full(*b"iinf", 0, 0, &iinf_body));
+    let probe_iloc = iloc_v0(&[(1, 0, grid_payload.len() as u64)]);
+    let mut probe_body = body.clone();
+    probe_body.extend_from_slice(&probe_iloc);
+    let mdat_start = (header.len() + full(*b"meta", 0, 0, &probe_body).len() + 8) as u64;
+    let iloc = iloc_v0(&[(1, mdat_start, grid_payload.len() as u64)]);
+    body.extend_from_slice(&iloc);
+    let mut out = header;
+    out.extend_from_slice(&full(*b"meta", 0, 0, &body));
+    out.extend_from_slice(&bx(*b"mdat", &grid_payload));
+    let parser = AvifParser::from_bytes(&out)?;
+    assert!(parser.grid_tiles().is_err(), "missing dimg must fail");
     Ok(())
 }
 
