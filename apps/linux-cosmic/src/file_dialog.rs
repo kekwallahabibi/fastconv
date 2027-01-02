@@ -322,32 +322,6 @@ impl OptionEntry {
 // URI helpers
 // ---------------------------------------------------------------------------
 
-fn is_uri_unreserved(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/')
-}
-
-/// Percent-encode a path into a `file://` URI. `folder` appends the
-/// trailing slash the portal expects for `current_folder`.
-pub(crate) fn path_to_file_uri(path: &Path, folder: bool) -> String {
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let bytes = path.as_os_str().as_bytes();
-    let mut uri = String::with_capacity(bytes.len() + 8);
-    uri.push_str("file://");
-    for &byte in bytes {
-        if is_uri_unreserved(byte) {
-            uri.push(char::from(byte));
-        } else {
-            uri.push('%');
-            uri.push(char::from(HEX[usize::from(byte >> 4)]));
-            uri.push(char::from(HEX[usize::from(byte & 0x0F)]));
-        }
-    }
-    if folder && bytes.last() != Some(&b'/') {
-        uri.push('/');
-    }
-    uri
-}
-
 fn hex_value(byte: u8) -> Result<u8> {
     match byte {
         b'0'..=b'9' => Ok(byte - b'0'),
@@ -1529,16 +1503,17 @@ mod tests {
     }
 
     #[test]
-    fn percent_encoding_roundtrip() -> Result<()> {
-        let path = Path::new("/home/user/My Files/a+b & 100%.png");
-        let uri = path_to_file_uri(path, false);
-        assert_eq!(uri, "file:///home/user/My%20Files/a%2Bb%20%26%20100%25.png");
-        assert_eq!(file_uri_to_path(&uri)?, path);
-        // Unicode survives as UTF-8 percent bytes.
-        let uni = Path::new("/media/Müller/☃.txt");
-        assert_eq!(file_uri_to_path(&path_to_file_uri(uni, false))?, uni);
-        // Folder URIs gain the trailing slash.
-        assert_eq!(path_to_file_uri(Path::new("/tmp"), true), "file:///tmp/");
+    fn percent_decoding() -> Result<()> {
+        // Encoded URIs as a conforming portal would emit them.
+        assert_eq!(
+            file_uri_to_path("file:///home/user/My%20Files/a%2Bb%20%26%20100%25.png")?,
+            Path::new("/home/user/My Files/a+b & 100%.png")
+        );
+        // Unicode arrives as UTF-8 percent bytes.
+        assert_eq!(
+            file_uri_to_path("file:///media/M%C3%BCller/%E2%98%83.txt")?,
+            Path::new("/media/Müller/☃.txt")
+        );
         Ok(())
     }
 
