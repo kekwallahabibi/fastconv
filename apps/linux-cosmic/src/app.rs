@@ -8837,13 +8837,18 @@ pub fn run() -> iced::Result {
 /// Returns an error when the window cannot be created or the iced event loop
 /// fails to start.
 pub fn run_with_paths(paths: Vec<PathBuf>) -> iced::Result {
-    iced::application(move || boot_with_paths(paths.clone()), update, view)
+    let result = iced::application(move || boot_with_paths(paths.clone()), update, view)
         .title("fastconv — COSMIC")
         .theme(|_state: &Gui| Theme::custom("fastconv-cosmic", theme::palette()))
         .style(|_state: &Gui, theme_ref: &Theme| theme::application_style(theme_ref))
         .subscription(subscription)
         .window(window_settings())
-        .run()
+        .run();
+    // Drain and join pooled blocking workers before returning, mirroring
+    // the previous tokio runtime drop: in-flight jobs finish (releasing
+    // staging artifacts/reservations) instead of dying at process exit.
+    crate::blocking::shutdown();
+    result
 }
 
 #[cfg(test)]
