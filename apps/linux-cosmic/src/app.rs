@@ -21,6 +21,7 @@ use iced::{ContentFit, Element, Length, Size, Subscription, Task, Theme, keyboar
 use fastconv_domain::{GpuBackend, ImageOutputFormat, TargetVideoCodec, VideoContainerFormat};
 
 use crate::branding;
+use crate::file_dialog::{FileDialog, FileDialogError};
 use crate::frames::{
     self, BackendChoice as FramesBackendChoice, CompressionChoice as FramesCompressionChoice,
     FormatChoice, FramesCompletion, FramesDraft, FramesField,
@@ -2379,18 +2380,87 @@ pub fn boot_with_paths(paths: Vec<PathBuf>) -> (Gui, Task<Message>) {
     (gui, task)
 }
 
+/// Outcome slot shared between a dialog thread and its future.
+struct DialogSlot<T> {
+    result: Option<Result<T, FileDialogError>>,
+    waker: Option<Waker>,
+}
+
+/// Future resolved by a dedicated file-dialog thread.
+struct DialogTask<T>(Arc<Mutex<DialogSlot<T>>>);
+
+impl<T> Future for DialogTask<T> {
+    type Output = Result<T, FileDialogError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(result) = slot.result.take() {
+            Poll::Ready(result)
+        } else {
+            slot.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+/// Run one portal dialog on its own thread. Dialogs are user-paced
+/// (the portal waits indefinitely for a pick), so they must neither
+/// occupy the shared bounded blocking pool nor block process exit:
+/// the previous tokio/`rfd` setup detached dialog awaits instead of
+/// joining them, and `blocking::shutdown()` would join pool workers.
+fn run_file_dialog<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, FileDialogError> + Send + 'static,
+) -> DialogTask<T> {
+    let slot = Arc::new(Mutex::new(DialogSlot {
+        result: None,
+        waker: None,
+    }));
+    let thread_slot = Arc::clone(&slot);
+    let spawned = std::thread::Builder::new()
+        .name("fastconv-file-dialog".to_string())
+        .spawn(move || {
+            // Contain panics like the blocking pool does: a panicking
+            // dialog must resolve its future with an error, never hang.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| {
+                    Err(FileDialogError::Io(std::io::Error::other(
+                        "file dialog panicked",
+                    )))
+                });
+            let mut guard = thread_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.result = Some(result);
+            if let Some(waker) = guard.waker.take() {
+                waker.wake();
+            }
+        });
+    if let Err(err) = spawned {
+        // Thread-start failure reaches the picker futures as an error
+        // instead of panicking on the UI thread (std::thread::spawn).
+        let mut guard = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.result = Some(Err(FileDialogError::Io(err)));
+    }
+    DialogTask(slot)
+}
+
 fn pick_files_with_task(map: fn(Option<Vec<PathBuf>>) -> Message) -> Task<Message> {
     Task::perform(
         async {
-            rfd::AsyncFileDialog::new()
-                .pick_files()
-                .await
-                .map(|handles| {
-                    handles
-                        .into_iter()
-                        .map(|handle| handle.path().to_path_buf())
-                        .collect()
-                })
+            // The portal client blocks on the session bus while the user
+            // picks, so it runs on a dedicated dialog thread (R-COSMIC-01).
+            match run_file_dialog(|| FileDialog::new().pick_files()).await {
+                Ok(picked) => picked,
+                Err(err) => {
+                    eprintln!("file dialog failed: {err}");
+                    None
+                }
+            }
         },
         map,
     )
@@ -2403,10 +2473,13 @@ fn pick_files_task() -> Task<Message> {
 fn pick_folder_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
     Task::perform(
         async {
-            rfd::AsyncFileDialog::new()
-                .pick_folder()
-                .await
-                .map(|handle| handle.path().to_path_buf())
+            match run_file_dialog(|| FileDialog::new().pick_folder()).await {
+                Ok(picked) => picked,
+                Err(err) => {
+                    eprintln!("file dialog failed: {err}");
+                    None
+                }
+            }
         },
         map,
     )
@@ -2415,10 +2488,13 @@ fn pick_folder_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
 fn pick_file_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
     Task::perform(
         async {
-            rfd::AsyncFileDialog::new()
-                .pick_file()
-                .await
-                .map(|handle| handle.path().to_path_buf())
+            match run_file_dialog(|| FileDialog::new().pick_file()).await {
+                Ok(picked) => picked,
+                Err(err) => {
+                    eprintln!("file dialog failed: {err}");
+                    None
+                }
+            }
         },
         map,
     )
@@ -2428,11 +2504,15 @@ fn pick_file_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
 fn save_file_task(default_name: String, map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
     Task::perform(
         async move {
-            rfd::AsyncFileDialog::new()
-                .set_file_name(default_name)
-                .save_file()
+            match run_file_dialog(move || FileDialog::new().set_file_name(default_name).save_file())
                 .await
-                .map(|handle| handle.path().to_path_buf())
+            {
+                Ok(picked) => picked,
+                Err(err) => {
+                    eprintln!("file dialog failed: {err}");
+                    None
+                }
+            }
         },
         map,
     )
