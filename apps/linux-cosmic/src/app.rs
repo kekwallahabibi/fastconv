@@ -2385,7 +2385,7 @@ fn pick_files_with_task(map: fn(Option<Vec<PathBuf>>) -> Message) -> Task<Messag
         async {
             // The portal client blocks on the session bus while the user
             // picks, so it runs on a blocking worker (R-COSMIC-01).
-            match tokio::task::spawn_blocking(|| FileDialog::new().pick_files()).await {
+            match crate::blocking::spawn_blocking(|| FileDialog::new().pick_files()).await {
                 Ok(Ok(picked)) => picked,
                 Ok(Err(_)) | Err(_) => None,
             }
@@ -2401,7 +2401,7 @@ fn pick_files_task() -> Task<Message> {
 fn pick_folder_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
     Task::perform(
         async {
-            match tokio::task::spawn_blocking(|| FileDialog::new().pick_folder()).await {
+            match crate::blocking::spawn_blocking(|| FileDialog::new().pick_folder()).await {
                 Ok(Ok(picked)) => picked,
                 Ok(Err(_)) | Err(_) => None,
             }
@@ -2413,7 +2413,7 @@ fn pick_folder_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
 fn pick_file_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
     Task::perform(
         async {
-            match tokio::task::spawn_blocking(|| FileDialog::new().pick_file()).await {
+            match crate::blocking::spawn_blocking(|| FileDialog::new().pick_file()).await {
                 Ok(Ok(picked)) => picked,
                 Ok(Err(_)) | Err(_) => None,
             }
@@ -2426,7 +2426,7 @@ fn pick_file_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
 fn save_file_task(default_name: String, map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || {
+            match crate::blocking::spawn_blocking(move || {
                 FileDialog::new().set_file_name(default_name).save_file()
             })
             .await
