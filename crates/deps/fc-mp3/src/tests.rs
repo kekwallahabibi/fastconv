@@ -620,3 +620,198 @@ fn drain_boundary_lengths_encode_without_panicking() -> TestResult {
     }
     Ok(())
 }
+
+/// Parabolic stereo chirp matching the `audio_60s_stereo.wav` fixture shape
+/// (constant period for the first 0.25 s, then sweeping upward).
+fn fixture_style_chirp_stereo(rate: u32, seconds: usize) -> Vec<f32> {
+    let frames = usize::try_from(rate).unwrap_or(0) * seconds;
+    let mut phase_l: u16 = 0;
+    let mut phase_r: u16 = 8_192;
+    let mut phase_bass: u16 = 0;
+    let parabolic = |phase: u16| -> i64 {
+        let signed = i64::from(phase) - 32_768;
+        (signed * (32_768 - signed.abs())) >> 14
+    };
+    let mut out = Vec::with_capacity(frames * 2);
+    for frame in 0..frames {
+        let sweep = u16::try_from((frame / 12_000) % 240).unwrap_or(0);
+        phase_l = phase_l.wrapping_add(300 + sweep);
+        phase_r = phase_r.wrapping_add(450 + sweep);
+        phase_bass = phase_bass.wrapping_add(150);
+        let bass = parabolic(phase_bass) / 3;
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "16-bit synthetic PCM fits f32 cleanly"
+        )]
+        {
+            out.push((parabolic(phase_l) + bass).clamp(-32_767, 32_767) as f32 / 32_768.0);
+            out.push((parabolic(phase_r) + bass).clamp(-32_767, 32_767) as f32 / 32_768.0);
+        }
+    }
+    out
+}
+
+fn lame_crc16(bytes: &[u8]) -> u16 {
+    let mut crc = 0_u16;
+    for &byte in bytes {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xA001
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
+#[test]
+fn periodic_prefix_chirp_aligns_without_sample_slip_over_six_seconds() -> TestResult {
+    let rate = 48_000_u32;
+    let channels = 2_usize;
+    let pcm = fixture_style_chirp_stereo(rate, 6);
+    let input_frames = pcm.len() / channels;
+    let mut encoder = Mp3Encoder::new(Mp3EncoderConfig {
+        bitrate_kbps: 192,
+        vbr_quality: None,
+    });
+    encoder.push_pcm_f32(&pcm, 2, rate)?;
+    encoder.finish();
+    let mut bytes = Vec::new();
+    loop {
+        match encoder.next_packet() {
+            Ok(packet) => bytes.extend_from_slice(&packet),
+            Err(Error::Eof | Error::Again) => break,
+            Err(err) => return Err(Box::new(err)),
+        }
+    }
+    let tag = encoder
+        .lame_tag_frame()
+        .ok_or("missing finalized LAME tag")?;
+    let tag_offset = 4 + 32;
+    assert_eq!(&tag[tag_offset..tag_offset + 4], b"Info");
+    assert_eq!(
+        u32::from_be_bytes(tag[tag_offset + 4..tag_offset + 8].try_into()?),
+        0x0F
+    );
+    let frames_written = u32::from_be_bytes(tag[tag_offset + 8..tag_offset + 12].try_into()?);
+    let lame = tag_offset + 120;
+    assert_eq!(&tag[lame..lame + 9], b"LAMEfcmp3");
+    let enc_delay = (u32::from(tag[lame + 21]) << 4) | (u32::from(tag[lame + 22]) >> 4);
+    let enc_padding = ((u32::from(tag[lame + 22]) & 0x0F) << 8) | u32::from(tag[lame + 23]);
+    assert_eq!(enc_delay, 1088 - 529);
+    let emitted_frames = frames_written * 1152;
+    assert_eq!(
+        emitted_frames - (enc_delay + 529) - (enc_padding - 529),
+        u32::try_from(input_frames)?
+    );
+    // Anchor the CRC helper to the canonical CRC-16/IBM (ARC) check value.
+    assert_eq!(lame_crc16(b"123456789"), 0xBB3D);
+    let stored_crc = u16::from_be_bytes(tag[lame + 34..lame + 36].try_into()?);
+    assert_eq!(stored_crc, lame_crc16(&tag[..lame + 34]));
+
+    let decoded = decode_all(&bytes)?;
+    // Score the first 0.5 s across 0..=2048 frames: without the leading FIR
+    // pre-pad, startup attenuation lets the 437-sample periodic alias (lag
+    // ~1013) beat the true delay.
+    let prefix_samples = 24_000 * channels;
+    let mut best_lag = 0_usize;
+    let mut best_prefix = f64::NEG_INFINITY;
+    for lag in 0..=2_048_usize {
+        let off = lag * channels;
+        if off + prefix_samples > decoded.len() {
+            break;
+        }
+        let mut sig = 0.0_f64;
+        let mut err = 0.0_f64;
+        let mut i = 0_usize;
+        while i < prefix_samples {
+            let r = f64::from(pcm[i]);
+            let d = f64::from(decoded[off + i]);
+            sig += r * r;
+            err += (r - d) * (r - d);
+            i += 16;
+        }
+        let snr = 10.0 * (sig / err).log10();
+        if snr > best_prefix {
+            best_prefix = snr;
+            best_lag = lag;
+        }
+    }
+    assert_eq!(
+        best_lag, 1088,
+        "prefix alignment latched onto wrong lag {best_lag} ({best_prefix:.2} dB)"
+    );
+    let aligned = &decoded[best_lag * channels..];
+    // Startup block must stay accurate (no attenuated/zeroed priming ramp:
+    // was ~3.9 dB before the pre-pad, ~30 dB for libmp3lame on this step onset).
+    let startup_snr = prefix_snr_db(&pcm[..576 * channels], &aligned[..576 * channels]);
+    assert!(
+        startup_snr >= 30.0,
+        "startup SNR too low: {startup_snr:.2} dB"
+    );
+    // Every 1 s window over the full 6 s chirp must hold high SNR (no drift).
+    for sec in 0..6_usize {
+        let start = sec * rate as usize * channels;
+        let end = start + rate as usize * channels;
+        let win_snr = prefix_snr_db(&pcm[start..end], &aligned[start..end]);
+        assert!(
+            win_snr >= 40.0,
+            "second {sec} SNR decayed to {win_snr:.2} dB at lag {best_lag}"
+        );
+    }
+    let full_snr = prefix_snr_db(&pcm, aligned);
+    assert!(full_snr >= 40.0, "full 6 s SNR too low: {full_snr:.2} dB");
+    Ok(())
+}
+
+#[test]
+fn lame_gapless_header_matches_mpeg2_and_skips_small_frames() -> TestResult {
+    // MPEG-2 stereo 22.05 kHz 64 kbps (208-byte frame >= 4 + 17 + 156): full LAME tag.
+    let pcm = sine_pcm(22_050, 2, 0.5, 440.0, 0.5);
+    let mut enc = Mp3Encoder::new(Mp3EncoderConfig {
+        bitrate_kbps: 64,
+        vbr_quality: None,
+    });
+    enc.push_pcm_f32(&pcm, 2, 22_050)?;
+    enc.finish();
+    let tag = enc.lame_tag_frame().ok_or("missing MPEG-2 tag")?;
+    let tag_offset = 4 + 17;
+    assert_eq!(
+        u32::from_be_bytes(tag[tag_offset + 4..tag_offset + 8].try_into()?),
+        0x0F
+    );
+    let frames_written = u32::from_be_bytes(tag[tag_offset + 8..tag_offset + 12].try_into()?);
+    let lame = tag_offset + 120;
+    let enc_delay = (u32::from(tag[lame + 21]) << 4) | (u32::from(tag[lame + 22]) >> 4);
+    let enc_padding = ((u32::from(tag[lame + 22]) & 0x0F) << 8) | u32::from(tag[lame + 23]);
+    assert_eq!(enc_delay, 1088 - 529);
+    assert_eq!(
+        frames_written * 576 - (enc_delay + 529) - (enc_padding - 529),
+        u32::try_from(pcm.len() / 2)?
+    );
+    assert_eq!(
+        u16::from_be_bytes(tag[lame + 34..lame + 36].try_into()?),
+        lame_crc16(&tag[..lame + 34])
+    );
+
+    // MPEG-1 stereo 44.1 kHz 32 kbps (104-byte frame < 4 + 32 + 156): falls back to flags 0x03.
+    let pcm_small = sine_pcm(44_100, 2, 0.25, 440.0, 0.5);
+    let mut enc_small = Mp3Encoder::new(Mp3EncoderConfig {
+        bitrate_kbps: 32,
+        vbr_quality: None,
+    });
+    enc_small.push_pcm_f32(&pcm_small, 2, 44_100)?;
+    enc_small.finish();
+    let small_tag = enc_small
+        .lame_tag_frame()
+        .ok_or("missing small-frame tag")?;
+    let small_off = 4 + 32;
+    assert_eq!(&small_tag[small_off..small_off + 4], b"Info");
+    assert_eq!(
+        u32::from_be_bytes(small_tag[small_off + 4..small_off + 8].try_into()?),
+        0x03
+    );
+    Ok(())
+}
