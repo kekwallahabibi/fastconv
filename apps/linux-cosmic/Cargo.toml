@@ -43,7 +43,6 @@ iced = { version = "0.14.0", features = [
 ] }
 fc-png = { path = "../../crates/deps/fc-png" }
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
-tokio = { version = "1", features = ["sync", "rt", "time"] }
 
 [lints.rust]
 unsafe_code = "forbid"

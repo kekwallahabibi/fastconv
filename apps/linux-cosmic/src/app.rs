@@ -1426,7 +1426,7 @@ impl Gui {
         self.pending_probes = self.pending_probes.saturating_add(1);
         Task::perform(
             async move {
-                match tokio::task::spawn_blocking(move || probe_paths(&paths, capacity)).await {
+                match crate::blocking::spawn_blocking(move || probe_paths(&paths, capacity)).await {
                     Ok((items, note)) => (generation, items, note),
                     Err(err) => (
                         generation,
@@ -1815,7 +1815,7 @@ impl Gui {
                     }
                     outcome
                 };
-                match tokio::task::spawn_blocking(work).await {
+                match crate::blocking::spawn_blocking(work).await {
                     Ok(outcome) => outcome,
                     Err(err) => {
                         release_empty_reservation(&cleanup_target);
@@ -2408,7 +2408,8 @@ fn frames_compression_choices(format: ImageOutputFormat) -> Vec<FramesCompressio
 fn frames_execution_task(observer: GuiExecutionObserver, draft: FramesDraft) -> Task<Message> {
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || draft.execute_with_observer(&observer)).await
+            match crate::blocking::spawn_blocking(move || draft.execute_with_observer(&observer))
+                .await
             {
                 Ok(result) => result,
                 Err(error) => Err(WorkspaceRunError::Failed(format!(
@@ -2424,7 +2425,8 @@ fn frames_execution_task(observer: GuiExecutionObserver, draft: FramesDraft) -> 
 fn stack_execution_task(observer: GuiExecutionObserver, draft: StackDraft) -> Task<Message> {
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || draft.execute_with_observer(&observer)).await
+            match crate::blocking::spawn_blocking(move || draft.execute_with_observer(&observer))
+                .await
             {
                 Ok(result) => result,
                 Err(error) => Err(WorkspaceRunError::Failed(format!(
@@ -2456,7 +2458,7 @@ fn queue_stack_folder(state: &mut Gui, path: PathBuf, seq: u64) -> Task<Message>
     Task::perform(
         async move {
             let display_path = path.clone();
-            let scanned = match tokio::task::spawn_blocking(move || {
+            let scanned = match crate::blocking::spawn_blocking(move || {
                 stack::scan_image_folder_with_limit(&path, stack::MAX_FOLDER_ENTRIES)
             })
             .await
@@ -2611,7 +2613,7 @@ fn queue_frames_folder(state: &mut Gui, path: PathBuf) -> Task<Message> {
     Task::perform(
         async move {
             let display_path = path.clone();
-            let scanned = match tokio::task::spawn_blocking(move || {
+            let scanned = match crate::blocking::spawn_blocking(move || {
                 frames::scan_source_folder_with_limit(&path, frames::MAX_FOLDER_ENTRIES)
             })
             .await
@@ -3983,7 +3985,8 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             };
             Task::perform(
                 async move {
-                    match tokio::task::spawn_blocking(move || open_output_folder(&directory)).await
+                    match crate::blocking::spawn_blocking(move || open_output_folder(&directory))
+                        .await
                     {
                         Ok(result) => result,
                         Err(error) => Err(format!("open folder task failed: {error}")),
