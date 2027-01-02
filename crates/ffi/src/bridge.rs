@@ -494,7 +494,7 @@ pub(crate) fn error_json(err: &FfiError) -> String {
         out.push_str(",\"feature\":");
         out.push_str(&quoted(feature));
     }
-    out.push_str("}}}");
+    out.push_str("}}");
     out
 }
 
@@ -807,6 +807,34 @@ mod tests {
             response.contains("file descriptor must be non-negative"),
             "{response}"
         );
+    }
+
+    #[test]
+    fn error_json_output_is_well_formed_json() {
+        // Regression: the builder opened two objects but appended three
+        // closing braces, so every error response was invalid JSON and
+        // Kotlin mapped it to a generic pipeline failure. Parsing the
+        // full output (which rejects trailing characters) pins the shape.
+        for err in [
+            FfiError::Cancelled,
+            FfiError::Io {
+                reason: "disk full".to_owned(),
+            },
+            FfiError::FeatureDisabled {
+                feature: "img-avif".to_owned(),
+                reason: "compiled out".to_owned(),
+            },
+        ] {
+            let text = error_json(&err);
+            let parsed = crate::json::parse(&text);
+            assert!(parsed.is_ok(), "error output must parse as JSON: {text}");
+            let expected_fields = if text.contains("\"feature\"") { 3 } else { 2 };
+            if let Ok(parsed) = parsed {
+                let error = parsed.get("error").and_then(|value| value.as_object().ok());
+                assert!(error.is_some(), "error output must carry an object: {text}");
+                assert_eq!(error.map_or(0, <[_]>::len), expected_fields, "{text}");
+            }
+        }
     }
 
     #[test]

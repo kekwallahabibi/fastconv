@@ -108,10 +108,6 @@ case "$ABI" in
     *) echo "error: unsupported ABI '$ABI' (expected arm64-v8a, x86_64 or all)" >&2; exit 2 ;;
 esac
 [[ "$API_LEVEL" =~ ^[0-9]+$ ]] || { echo "error: --api-level must be an integer" >&2; exit 2; }
-if "$BINDINGS_ONLY" && "$SKIP_BINDINGS"; then
-    echo "error: --bindings-only and --skip-bindings are mutually exclusive" >&2
-    exit 2
-fi
 if "$SLIM" && "$FULL"; then
     echo "error: --slim and --full are mutually exclusive" >&2
     exit 2
