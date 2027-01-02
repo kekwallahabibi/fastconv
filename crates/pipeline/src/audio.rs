@@ -7272,7 +7272,7 @@ mod tests {
         Ok(())
     }
 
-    fn mp3_first_frame_bitrate_kbps(path: &Path) -> Result<u32, PipelineError> {
+    fn mp3_first_audio_frame_bitrate_kbps(path: &Path) -> Result<u32, PipelineError> {
         const MPEG1_KBPS: [u32; 16] = [
             0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 0,
         ];
@@ -7283,8 +7283,12 @@ mod tests {
             path: path.to_path_buf(),
             source,
         })?;
+        // The first frame is the Info/LAME tag frame, sized at the smallest
+        // fitting bitrate rather than the audio rate; skip it by its
+        // header-declared length and report the first audio frame's rate.
+        let mut skip_until = 0_usize;
         for (index, pair) in bytes.windows(2).enumerate() {
-            if pair[0] != 0xFF || pair[1] & 0xE0 != 0xE0 {
+            if index < skip_until || pair[0] != 0xFF || pair[1] & 0xE0 != 0xE0 {
                 continue;
             }
             let version = (pair[1] >> 3) & 0b11;
@@ -7296,7 +7300,31 @@ mod tests {
             };
             let bitrate_index = usize::from((header >> 4) & 0x0F);
             let table = if version == 3 { MPEG1_KBPS } else { MPEG2_KBPS };
-            return Ok(table[bitrate_index]);
+            let kbps = table[bitrate_index];
+            let mono = (header >> 6) & 0b11 == 3;
+            let side = match (version == 3, mono) {
+                (true, true) | (false, false) => 17_usize,
+                (true, false) => 32,
+                (false, true) => 9,
+            };
+            let tag_at = index + 4 + side;
+            if bytes
+                .get(tag_at..tag_at + 4)
+                .is_some_and(|tag| tag == b"Info" || tag == b"Xing")
+            {
+                let rate_idx = usize::from((header >> 2) & 0b11);
+                let rate = match version {
+                    3 => [44_100_u32, 48_000, 32_000][rate_idx.min(2)],
+                    2 => [22_050, 24_000, 16_000][rate_idx.min(2)],
+                    _ => [11_025, 12_000, 8_000][rate_idx.min(2)],
+                };
+                let coeff = if version == 3 { 144_u32 } else { 72 };
+                let frame_len =
+                    (coeff * kbps * 1000 / rate) as usize + usize::from(header >> 1 & 1);
+                skip_until = index + frame_len;
+                continue;
+            }
+            return Ok(kbps);
         }
         Err(PipelineError::DecodeFailed {
             path: path.to_path_buf(),
@@ -7328,8 +7356,11 @@ mod tests {
                 options,
             ))?;
         }
-        assert_eq!(mp3_first_frame_bitrate_kbps(&high)?, 320);
-        assert_eq!(mp3_first_frame_bitrate_kbps(&default)?, MP3_BITRATE_KBPS);
+        assert_eq!(mp3_first_audio_frame_bitrate_kbps(&high)?, 320);
+        assert_eq!(
+            mp3_first_audio_frame_bitrate_kbps(&default)?,
+            MP3_BITRATE_KBPS
+        );
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }

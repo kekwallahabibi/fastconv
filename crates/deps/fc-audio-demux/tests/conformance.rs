@@ -418,3 +418,84 @@ fn disabled_alac_feature_returns_unsupported() -> TestResult {
     assert!(matches!(err, Error::Unsupported(_)), "got {err}");
     Ok(())
 }
+
+#[test]
+fn mp3_encode_decode_roundtrip_is_sample_aligned() -> TestResult {
+    // fc_mp3 now writes a full LAME gapless tag (stored delay excludes the
+    // decoder's inherent 529). The demux decoder must skip delay+529 and
+    // trim padding-529, or every roundtrip shifts 529 samples early and
+    // drops the last 529 real samples (the frame count stays correct,
+    // masking the slip — so assert content alignment at lag 0, not length).
+    let rate = 48_000_usize;
+    let frames = rate / 2;
+    let mut pcm = Vec::with_capacity(frames * 2);
+    for i in 0..frames {
+        #[allow(
+            clippy::cast_precision_loss,
+            clippy::cast_possible_truncation,
+            reason = "24000-frame synthetic PCM fits f64 cleanly and narrows to f32"
+        )]
+        {
+            let t = i as f64 / rate as f64;
+            let env = 0.2 + 0.8 * (i as f64 / frames as f64);
+            let left = (2.0 * std::f64::consts::PI * 440.0 * t).sin() * 0.5 * env;
+            let right = (2.0 * std::f64::consts::PI * 660.0 * t).sin() * 0.5 * env;
+            pcm.push(left as f32);
+            pcm.push(right as f32);
+        }
+    }
+    let mut encoder = fc_mp3::Mp3Encoder::new(fc_mp3::Mp3EncoderConfig {
+        bitrate_kbps: 192,
+        vbr_quality: None,
+    });
+    encoder.push_pcm_f32(&pcm, 2, 48_000)?;
+    encoder.finish();
+    let mut bytes = Vec::new();
+    loop {
+        match encoder.next_packet() {
+            Ok(packet) => bytes.extend_from_slice(&packet),
+            Err(fc_mp3::Error::Eof | fc_mp3::Error::Again) => break,
+            Err(err) => return Err(Box::new(err)),
+        }
+    }
+    let mut reader = open_with_extension(Cursor::new(bytes), Some("mp3"))?;
+    let track = reader
+        .default_audio_track()
+        .ok_or_else(|| "no track".to_string())?
+        .clone();
+    let mut dec = make_audio_decoder(&track.params)?;
+    let mut buf = AudioBuffer::new();
+    let mut decoded: Vec<f32> = Vec::new();
+    while let Some(pkt) = reader.next_packet()? {
+        dec.decode_packet(&pkt.data, &mut buf)?;
+        let n = buf.samples_interleaved();
+        if n > 0 {
+            let start = decoded.len();
+            decoded.resize(start + n, 0.0);
+            buf.copy_to_f32(&mut decoded[start..]);
+        }
+    }
+    dec.flush(&mut buf)?;
+    let n = buf.samples_interleaved();
+    if n > 0 {
+        let start = decoded.len();
+        decoded.resize(start + n, 0.0);
+        buf.copy_to_f32(&mut decoded[start..]);
+    }
+    assert_eq!(
+        decoded.len(),
+        pcm.len(),
+        "gapless-trimmed frame count must equal input exactly"
+    );
+    let mut sig = 0.0_f64;
+    let mut err = 0.0_f64;
+    for (want, got) in pcm.iter().zip(&decoded) {
+        let r = f64::from(*want);
+        let d = f64::from(*got);
+        sig += r * r;
+        err += (r - d) * (r - d);
+    }
+    let snr = 10.0 * (sig / err).log10();
+    assert!(snr >= 25.0, "lag-0 roundtrip SNR {snr:.2} dB (529 slip?)");
+    Ok(())
+}

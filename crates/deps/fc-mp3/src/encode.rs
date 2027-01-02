@@ -53,6 +53,23 @@ const MDCT_SCALE: f32 = 1.0 / 18.0;
 /// PCM frames staged before a `produce` pass: bounds the analysis planes
 /// (and the internal drain cost) for arbitrarily large push slices.
 const PUSH_CHUNK_FRAMES: usize = 65_536;
+/// Leading silence prepended to the analysis planes so input sample 0 passes
+/// through all 512 taps of the polyphase analysis FIR without startup
+/// attenuation (which otherwise lets periodic prefixes alias past true lag).
+const PRE_PAD_FRAMES: usize = 512;
+/// Inherent MDCT/IMDCT overlap delay (18 subband blocks * 32 samples).
+const MDCT_DELAY_FRAMES: u64 = 576;
+/// Total raw roundtrip delay in frames (`PRE_PAD_FRAMES + MDCT_DELAY_FRAMES`).
+const TOTAL_DELAY_FRAMES: u64 = 512 + MDCT_DELAY_FRAMES;
+/// Standard Layer III decoder delay assumed by LAME gapless tags (e.g.
+/// `FFmpeg` skips `enc_delay + 529` leading frames and trims `enc_padding - 529`
+/// trailing frames).
+const LAME_DECODER_DELAY: u64 = 529;
+/// Byte offset of the 36-byte LAME tag from the `Info` marker
+/// (marker 4 + flags 4 + frames 4 + bytes 4 + TOC 100 + quality 4).
+const LAME_TAG_OFFSET: usize = 120;
+const LAME_INFO_LEN: usize = LAME_TAG_OFFSET + 36;
+const XING_FLAGS_FULL: u32 = 0x0F;
 /// Polyphase analysis scale; calibrated against the synthesis filterbank.
 const ANALYSIS_SCALE: f32 = 0.03125;
 
@@ -94,9 +111,14 @@ pub struct Mp3Encoder {
     packets: VecDeque<Vec<u8>>,
     tag_frame: Vec<u8>,
     tag_side_bytes: usize,
+    tag_has_lame: bool,
+    /// Running CRC-16/ARC over the audio frames (Info tag excluded), stored
+    /// in the LAME tag's music-CRC field at `finish`.
+    music_crc: u16,
     /// True while the first (Info tag) packet is still queued and may be
     /// patched with the final frame/byte counts.
     tag_queued: bool,
+    input_frames: u64,
     frames_written: u64,
     bytes_written: u64,
     frame_frac: u32,
@@ -116,7 +138,10 @@ impl Mp3Encoder {
             packets: VecDeque::new(),
             tag_frame: Vec::new(),
             tag_side_bytes: 0,
+            tag_has_lame: false,
+            music_crc: 0,
             tag_queued: false,
+            input_frames: 0,
             frames_written: 0,
             bytes_written: 0,
             frame_frac: 0,
@@ -164,7 +189,9 @@ impl Mp3Encoder {
         match self.params {
             None => {
                 self.params = Some(params);
-                self.planes = vec![Vec::new(); usize::from(channels)];
+                self.planes = (0..channels)
+                    .map(|_| vec![0.0_f32; PRE_PAD_FRAMES])
+                    .collect();
                 self.subband_blocks = (0..channels).map(|_| VecDeque::new()).collect();
                 self.emit_tag_frame(params);
                 Ok(params)
@@ -207,6 +234,9 @@ impl Mp3Encoder {
         // frame, so a rejected first push leaves no phantom stream behind.
         let params = self.resolve(channels, sample_rate)?;
         let channels = usize::from(params.channels);
+        self.input_frames = self
+            .input_frames
+            .saturating_add(u64::try_from(samples.len() / channels).unwrap_or(u64::MAX));
         // Stage and encode in bounded chunks instead of copying the whole
         // slice first: streaming callers pass very large PCM buffers.
         for block in samples.chunks(PUSH_CHUNK_FRAMES * channels) {
@@ -245,6 +275,9 @@ impl Mp3Encoder {
         }
         let params = self.resolve(channels, sample_rate)?;
         let channels = usize::from(params.channels);
+        self.input_frames = self
+            .input_frames
+            .saturating_add(u64::try_from(bytes.len() / frame_bytes).unwrap_or(u64::MAX));
         for block in bytes.chunks(PUSH_CHUNK_FRAMES * frame_bytes) {
             for frame in block.chunks_exact(frame_bytes) {
                 for ch in 0..channels {
@@ -269,6 +302,15 @@ impl Mp3Encoder {
         }
         self.finished = true;
         if self.params.is_some() {
+            if self.input_frames == 0 {
+                // Nothing was ever pushed (only empty slices): the planes
+                // hold just the FIR pre-pad, which would otherwise analyze
+                // into an extra silent frame. Drop it so an empty stream
+                // keeps the single trailing frame.
+                for plane in &mut self.planes {
+                    plane.clear();
+                }
+            }
             self.produce(true);
             self.finalize_tag();
         }
@@ -352,33 +394,75 @@ impl Mp3Encoder {
             Version::V1 => 144_u64,
             _ => 72,
         };
-        let nominal =
-            usize::try_from(coeff * u64::from(params.kbps) * 1000 / u64::from(params.rate))
-                .unwrap_or(0);
-        if nominal < 4 + side_bytes + 8 {
-            // Too small to even identify a tag: emit no metadata frame, so
-            // the first packet stays real audio (and the frame counter is not
-            // advanced by a frame that is never written).
+        // Size the metadata frame like LAME/FFmpeg do: pick the smallest
+        // table bitrate whose frame fits the full 156-byte Info+LAME block,
+        // so gapless delay/padding survive even at low audio bitrates (the
+        // tag frame's bitrate need not match the audio rate; decoders skip
+        // it). Sizing directly also leaves the audio padding cadence
+        // (`frame_frac`) untouched.
+        let needed = u64::try_from(4 + side_bytes + LAME_INFO_LEN).unwrap_or(0);
+        let table = match params.version {
+            Version::V1 => crate::BITRATES_MPEG1,
+            Version::V2 | Version::V25 => crate::BITRATES_MPEG2,
+        };
+        let tag_kbps = table
+            .iter()
+            .copied()
+            .filter(|&kbps| kbps > 0)
+            .find(|&kbps| coeff * u64::from(kbps) * 1000 / u64::from(params.rate) >= needed);
+        let Some(tag_kbps) = tag_kbps else {
+            // No table frame can hold the tag block: emit no metadata frame,
+            // so the first packet stays real audio (and the frame counter is
+            // not advanced by a frame that is never written).
             self.tag_frame = Vec::new();
             self.tag_side_bytes = 0;
             return;
-        }
-        let (frame_bytes, padding) = self.next_frame_bytes(params);
+        };
+        let frame_bytes =
+            usize::try_from(coeff * u64::from(tag_kbps) * 1000 / u64::from(params.rate))
+                .unwrap_or(0);
+        let header_params = StreamParams {
+            kbps: tag_kbps,
+            ..params
+        };
         let mut frame = vec![0_u8; frame_bytes];
-        frame[..4].copy_from_slice(&frame_header(params, padding));
+        frame[..4].copy_from_slice(&frame_header(header_params, false));
         // Side information stays all-zero: players recognize the Info
         // tag by the zeroed side-info block, and granule fields read as
         // silent (part2_3_length 0) for players that decode it anyway.
         // Placeholder counts are patched at finish.
         self.tag_side_bytes = side_bytes;
+        self.tag_has_lame = false;
         let tag_offset = 4 + side_bytes;
-        if frame.len() >= tag_offset + 16 {
-            // Room for marker, flags and both counts (patched at finish).
+        if frame.len() >= tag_offset + LAME_INFO_LEN {
+            // Room for Info marker, flags, counts, linear CBR TOC, quality
+            // and the 36-byte LAME gapless tag (delay/padding/CRC finalized
+            // at finish).
             frame[tag_offset..tag_offset + 4].copy_from_slice(b"Info");
-            frame[tag_offset + 4..tag_offset + 8].copy_from_slice(&0x03_u32.to_be_bytes());
-        } else if frame.len() >= tag_offset + 8 {
-            // Tiny frame: identify the tag without advertising absent fields.
-            frame[tag_offset..tag_offset + 4].copy_from_slice(b"Info");
+            frame[tag_offset + 4..tag_offset + 8].copy_from_slice(&XING_FLAGS_FULL.to_be_bytes());
+            for (i, slot) in frame[tag_offset + 16..tag_offset + 116]
+                .iter_mut()
+                .enumerate()
+            {
+                *slot = u8::try_from(i * 256 / 100).unwrap_or(0);
+            }
+            let lame = tag_offset + LAME_TAG_OFFSET;
+            frame[lame..lame + 9].copy_from_slice(b"LAMEfcmp3");
+            // Revision 0 (high nibble), CBR method 1 (low nibble).
+            frame[lame + 9] = 0x01;
+            // Misc byte: source-rate enum (bits 6-7: 0 = <=32 kHz, 1 = 44.1,
+            // 2 = 48) and stereo mode (bits 2-4: 0 mono, 1 stereo). The
+            // bitrate byte at lame+20 stays 0 on purpose: writing 128..=131
+            // there forms an H.263 start code that misleads FFmpeg's prober
+            // on tiny files (the predecessor crate's documented hazard).
+            let src_rate: u8 = match params.rate {
+                44_100 => 1,
+                48_000 => 2,
+                _ => 0,
+            };
+            let stereo = u8::from(params.channels != 1);
+            frame[lame + 24] = (src_rate << 6) | (stereo << 2);
+            self.tag_has_lame = true;
         }
         // Xing/Info counts exclude the metadata frame itself, while the byte
         // count includes it.
@@ -392,32 +476,48 @@ impl Mp3Encoder {
         if self.tag_frame.is_empty() {
             return;
         }
-        let at = 4 + self.tag_side_bytes + 8;
+        let gapless = self.params.map(|params| {
+            let spf = u64::try_from(params.version.samples_per_frame()).unwrap_or(1152);
+            let emitted = self.frames_written.saturating_mul(spf);
+            let trail =
+                emitted.saturating_sub(TOTAL_DELAY_FRAMES.saturating_add(self.input_frames));
+            let enc_delay = TOTAL_DELAY_FRAMES
+                .saturating_sub(LAME_DECODER_DELAY)
+                .min(0xFFF);
+            let enc_padding = trail.saturating_add(LAME_DECODER_DELAY).min(0xFFF);
+            (
+                u16::try_from(enc_delay).unwrap_or(0),
+                u16::try_from(enc_padding).unwrap_or(0),
+            )
+        });
+        let frames = u32::try_from(self.frames_written).unwrap_or(0);
+        let bytes = u32::try_from(self.bytes_written).unwrap_or(0);
         // Patch the queued first packet too, if it has not been drained
         // yet, so streaming callers that write packets verbatim (rather
         // than substituting `lame_tag_frame`) still emit final counts.
         if self.tag_queued
             && let Some(front) = self.packets.front_mut()
             && front.len() == self.tag_frame.len()
-            && front.len() >= at + 8
         {
-            front[at..at + 4].copy_from_slice(
-                &u32::try_from(self.frames_written)
-                    .unwrap_or(0)
-                    .to_be_bytes(),
+            patch_tag_frame(
+                front,
+                self.tag_side_bytes,
+                self.tag_has_lame,
+                frames,
+                bytes,
+                self.music_crc,
+                gapless,
             );
-            front[at + 4..at + 8]
-                .copy_from_slice(&u32::try_from(self.bytes_written).unwrap_or(0).to_be_bytes());
         }
-        if self.tag_frame.len() >= at + 8 {
-            self.tag_frame[at..at + 4].copy_from_slice(
-                &u32::try_from(self.frames_written)
-                    .unwrap_or(0)
-                    .to_be_bytes(),
-            );
-            self.tag_frame[at + 4..at + 8]
-                .copy_from_slice(&u32::try_from(self.bytes_written).unwrap_or(0).to_be_bytes());
-        }
+        patch_tag_frame(
+            &mut self.tag_frame,
+            self.tag_side_bytes,
+            self.tag_has_lame,
+            frames,
+            bytes,
+            self.music_crc,
+            gapless,
+        );
     }
 
     fn produce(&mut self, flushing: bool) {
@@ -603,6 +703,12 @@ impl Mp3Encoder {
         }
         let mut frame = Vec::from(frame_header(params, padding));
         frame.extend_from_slice(&writer.finish());
+        self.seal_frame(frame, frame_bytes)
+    }
+
+    /// Pad a finished audio frame to its declared length and fold it into
+    /// the stream counters (byte/frame totals and the LAME music CRC).
+    fn seal_frame(&mut self, mut frame: Vec<u8>, frame_bytes: usize) -> Vec<u8> {
         // The granule budgets keep the payload inside the frame; a longer
         // write would be silently truncated, so catch it in tests.
         debug_assert!(
@@ -612,10 +718,67 @@ impl Mp3Encoder {
             frame_bytes
         );
         frame.resize(frame_bytes, 0);
+        self.music_crc = crc16_update(self.music_crc, &frame);
         self.bytes_written += u64::try_from(frame_bytes).unwrap_or(0);
         self.frames_written += 1;
         frame
     }
+}
+
+fn patch_tag_frame(
+    frame: &mut [u8],
+    tag_side_bytes: usize,
+    has_lame: bool,
+    frames: u32,
+    bytes: u32,
+    music_crc: u16,
+    gapless: Option<(u16, u16)>,
+) {
+    let tag_offset = 4 + tag_side_bytes;
+    let at = tag_offset + 8;
+    if frame.len() >= at + 8 {
+        frame[at..at + 4].copy_from_slice(&frames.to_be_bytes());
+        frame[at + 4..at + 8].copy_from_slice(&bytes.to_be_bytes());
+    }
+    if has_lame && frame.len() >= tag_offset + LAME_INFO_LEN {
+        let lame = tag_offset + LAME_TAG_OFFSET;
+        // Music length (whole stream, tag frame included — the same value
+        // as the Xing byte count) and music CRC over the audio frames.
+        frame[lame + 28..lame + 32].copy_from_slice(&bytes.to_be_bytes());
+        frame[lame + 32..lame + 34].copy_from_slice(&music_crc.to_be_bytes());
+        if let Some((enc_delay, enc_padding)) = gapless {
+            frame[lame + 21] = u8::try_from(enc_delay >> 4).unwrap_or(0);
+            frame[lame + 22] =
+                u8::try_from(((enc_delay & 0x0F) << 4) | (enc_padding >> 8)).unwrap_or(0);
+            frame[lame + 23] = u8::try_from(enc_padding & 0xFF).unwrap_or(0);
+        }
+        // Tag CRC covers every frame byte before this field (LAME writer
+        // convention); it must come after all other fields are final.
+        let crc = lame_tag_crc16(&frame[..lame + 34]);
+        frame[lame + 34..lame + 36].copy_from_slice(&crc.to_be_bytes());
+    }
+}
+
+/// Reflected CRC-16/IBM (poly `0xA001`) continued from `crc` over `bytes`
+/// (the LAME tag CRC and the music CRC both use this CRC-16/ARC).
+fn crc16_update(mut crc: u16, bytes: &[u8]) -> u16 {
+    for &byte in bytes {
+        crc ^= u16::from(byte);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xA001
+            } else {
+                crc >> 1
+            };
+        }
+    }
+    crc
+}
+
+/// Tag CRC: reflected CRC-16/IBM (init `0`) over every Info-frame byte
+/// before the CRC field itself, stored big-endian at LAME tag bytes 34..36.
+fn lame_tag_crc16(bytes: &[u8]) -> u16 {
+    crc16_update(0, bytes)
 }
 
 /// Forward alias reduction: the transpose of the decoder's butterfly, applied

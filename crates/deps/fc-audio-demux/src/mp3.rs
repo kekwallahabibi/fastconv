@@ -237,6 +237,13 @@ fn is_xing_frame(frame: &[u8], hdr: Header) -> bool {
         .is_some_and(|tag| tag == b"Xing" || tag == b"Info")
 }
 
+/// Layer III decoder delay (528 + 1) every decoder adds on top of the
+/// encoder delay stored in a LAME tag: the stored delay/padding exclude
+/// it, so trimming raw decoded PCM must skip `delay + 529` leading frames
+/// and drop only `padding - 529` trailing frames (`FFmpeg` mp3dec
+/// convention). Well-formed LAME tags always carry `padding >= 529`.
+const LAME_DECODER_DELAY: u64 = 529;
+
 /// Parses LAME/Lavf encoder delay+padding (per-channel samples) from a
 /// `Xing`/`Info` frame following `FFmpeg`'s mp3dec layout: after the `Xing` fields,
 /// a 9-byte encoder version and 12 bytes of extension fields precede the
@@ -298,6 +305,8 @@ fn parse_vbr_frame_count(frame: &[u8], hdr: Header) -> Option<u64> {
                 u32::from_be_bytes(frame.get(xing_off + 8..xing_off + 12)?.try_into().ok()?);
             let total = u64::from(frames).saturating_mul(hdr.samples_per_frame() as u64);
             let (delay, padding) = parse_lame_pads(frame, hdr).unwrap_or((0, 0));
+            // Count only: the decoder-delay 529 cancels between the
+            // `delay + 529` lead trim and the `padding - 529` tail trim.
             let trimmed = total.saturating_sub(delay).saturating_sub(padding);
             return (trimmed > 0).then_some(trimmed);
         }
@@ -345,8 +354,10 @@ impl Mp3PacketDecoder {
             && let Some(hdr) = parse_header(data)
             && let Some((delay, padding)) = parse_lame_pads(data, hdr)
         {
-            self.trim_start = delay;
-            self.trim_end = padding;
+            // Stored LAME pads exclude the decoder's inherent 529-frame
+            // delay, which the raw decoder output still contains.
+            self.trim_start = delay.saturating_add(LAME_DECODER_DELAY);
+            self.trim_end = padding.saturating_sub(LAME_DECODER_DELAY);
             self.lame_parsed = true;
         }
         self.inner

@@ -136,6 +136,15 @@ fn sample_pts_us(sample_offset: u64, sample_rate: u32) -> i64 {
     )
 }
 
+/// Final decode-order sort for collected packets. The duration tie-break
+/// keeps zero-duration metadata packets (the MP3 Info/LAME tag, released
+/// last at encoder finish but stamped at the first packet's DTS) ahead of
+/// the audio packet sharing that DTS: decoders must see the tag before
+/// any audio so gapless trimming initializes from the stream start.
+fn sort_packets_decode_order(packets: &mut [ContainerPacket]) {
+    packets.sort_by_key(|packet| (packet.dts, packet.track, packet.duration));
+}
+
 /// File-relative timestamp of decoded sample `index` on the trim selector's
 /// floor-rounded grid. The edit filter uses the same floor computation, so the
 /// lead-in helper and the selector agree on where a sample lands.
@@ -2836,14 +2845,26 @@ impl StreamingAudioEncoder {
                 loop {
                     match encoder.next_packet() {
                         Ok(data) => {
+                            // The held first packet is the Info/LAME tag
+                            // frame: metadata, not audio. Keep it off the
+                            // container timeline (zero duration, no sample
+                            // offset advance), matching the raw MP3 demuxer,
+                            // so it cannot shift every audio packet by one
+                            // frame against the video.
+                            let first = *sample_offset == 0 && held_tag.is_none();
                             let pts = sample_pts_us(*sample_offset, *rate);
                             let next_pts =
                                 sample_pts_us(sample_offset.saturating_add(*frame_samples), *rate);
-                            let duration = u64::try_from(next_pts.saturating_sub(pts))
-                                .unwrap_or(1)
-                                .max(1);
-                            let first = *sample_offset == 0 && held_tag.is_none();
-                            *sample_offset = sample_offset.saturating_add(*frame_samples);
+                            let duration = if first {
+                                0
+                            } else {
+                                u64::try_from(next_pts.saturating_sub(pts))
+                                    .unwrap_or(1)
+                                    .max(1)
+                            };
+                            if !first {
+                                *sample_offset = sample_offset.saturating_add(*frame_samples);
+                            }
                             let packet = ContainerPacket {
                                 track: 0,
                                 pts,
@@ -3085,9 +3106,9 @@ impl StreamingAudioEncoder {
                 encoder.finish();
                 let mut out = Vec::new();
                 // `finish()` finalizes the Info tag's frame and byte counts.
-                // Replace the held placeholder before the muxer sees it. When
-                // the frame is too small for an identifiable tag the encoder
-                // emits none, and the held packet is real audio.
+                // Replace the held placeholder before the muxer sees it. (The
+                // encoder always emits a tag frame now; the fallback keeps
+                // the held packet's bytes if that ever changes.)
                 if let Some(mut held) = held_tag.take() {
                     if let Some(tag) = encoder.lame_tag_frame() {
                         held.data = tag.to_vec();
@@ -6741,7 +6762,7 @@ fn transcode_file<
                     packet.track = new_index;
                 }
             }
-            packets.sort_by_key(|packet| (packet.dts, packet.track));
+            sort_packets_decode_order(&mut packets);
             let out_media = crate::video_container::ContainerMedia {
                 tracks: staged_tracks,
                 packets,
@@ -8515,6 +8536,57 @@ mod tests {
         );
         assert!(packets.iter().all(|packet| packet.duration > 0));
         Ok(())
+    }
+
+    #[test]
+    fn streaming_mp3_tag_packet_stays_off_timeline() -> Result<(), PipelineError> {
+        // The held Info/LAME tag frame is metadata: it must carry zero
+        // duration and must not shift the first audio packet off pts 0
+        // (at tiny bitrates the bumped tag frame previously did both).
+        let samples = sine(48_000, 48_000, 2);
+        let (mut encoder, _) = StreamingAudioEncoder::start(
+            TargetAudioCodec::Mp3,
+            2,
+            48_000,
+            default_config(TargetAudioCodec::Mp3),
+        )?;
+        let pushed = encoder.push(&samples)?;
+        let finished = encoder.finish(false)?;
+        assert!(!pushed.is_empty(), "audio packets expected from push");
+        assert_eq!(pushed[0].pts, 0, "first audio packet starts at 0");
+        assert!(
+            pushed.iter().all(|packet| packet.duration > 0),
+            "audio packets keep positive durations"
+        );
+        // finish() emits the held tag placeholder first.
+        let tag = &finished[0];
+        assert_eq!(tag.pts, 0);
+        assert_eq!(tag.duration, 0, "tag frame stays off the timeline");
+        Ok(())
+    }
+
+    #[test]
+    fn decode_order_sort_puts_zero_duration_tag_before_same_dts_audio() {
+        // Arrival order at the final sort: audio0 (emitted during push),
+        // then the held MP3 tag (released at finish), then the rest. Both
+        // share DTS 0; the tag must sort first so decoders initialize
+        // gapless trimming before any audio sample.
+        let packet = |dts: i64, duration: u64, tag: u8| ContainerPacket {
+            track: 1,
+            pts: dts,
+            dts,
+            duration,
+            keyframe: true,
+            data: vec![tag],
+        };
+        let mut packets = vec![
+            packet(0, 24_000, 1),
+            packet(0, 0, 9),
+            packet(24_000, 24_000, 2),
+        ];
+        sort_packets_decode_order(&mut packets);
+        let order: Vec<u8> = packets.iter().map(|p| p.data[0]).collect();
+        assert_eq!(order, vec![9, 1, 2], "tag, then audio in DTS order");
     }
 
     #[test]
