@@ -2,7 +2,11 @@
 //! progress bar and the FX drawer. All decisions live in headless modules.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -1426,7 +1430,7 @@ impl Gui {
         self.pending_probes = self.pending_probes.saturating_add(1);
         Task::perform(
             async move {
-                match tokio::task::spawn_blocking(move || probe_paths(&paths, capacity)).await {
+                match crate::blocking::spawn_blocking(move || probe_paths(&paths, capacity)).await {
                     Ok((items, note)) => (generation, items, note),
                     Err(err) => (
                         generation,
@@ -1815,7 +1819,7 @@ impl Gui {
                     }
                     outcome
                 };
-                match tokio::task::spawn_blocking(work).await {
+                match crate::blocking::spawn_blocking(work).await {
                     Ok(outcome) => outcome,
                     Err(err) => {
                         release_empty_reservation(&cleanup_target);
@@ -1977,22 +1981,90 @@ fn release_empty_reservation(path: &Path) {
     }
 }
 
-/// Launch the desktop file manager on `directory`.
+struct ChildWaitState {
+    outcome: Option<Result<(), String>>,
+    waker: Option<Waker>,
+}
+
+/// Future resolving when the detached `xdg-open` waiter thread reports the
+/// child exit status. Awaited at most once (inside `Task::perform`).
+struct ChildWaitFuture {
+    shared: Arc<Mutex<ChildWaitState>>,
+}
+
+impl Future for ChildWaitFuture {
+    type Output = Result<(), String>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = lock_child_wait(&self.shared);
+        if let Some(outcome) = state.outcome.take() {
+            return Poll::Ready(outcome);
+        }
+        let needs_waker = match &state.waker {
+            Some(waker) => !waker.will_wake(cx.waker()),
+            None => true,
+        };
+        if needs_waker {
+            state.waker = Some(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
+fn lock_child_wait(shared: &Mutex<ChildWaitState>) -> MutexGuard<'_, ChildWaitState> {
+    match shared.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Launch the desktop file manager on `directory` without occupying a
+/// pooled blocking worker while it runs.
 ///
-/// Runs on a blocking worker: `xdg-open` is an external process, and its
-/// failure (missing binary, non-zero exit) is reported, never swallowed.
-fn open_output_folder(directory: &Path) -> Result<(), String> {
-    let status = std::process::Command::new("xdg-open")
+/// Launching is a quick syscall, so it happens inline; the spawned child
+/// moves to a dedicated waiter thread (outside the blocking pool, never
+/// joined by pool shutdown — a foreground file manager may outlive the
+/// GUI) that `wait()`s to reap it and publish its exit status through
+/// [`ChildWaitFuture`], so non-zero exits still surface as errors and no
+/// zombie is left behind. Later folder requests launch immediately
+/// regardless of an earlier file-manager window.
+fn launch_open_output_folder(directory: &Path) -> Result<ChildWaitFuture, String> {
+    let mut child = std::process::Command::new("xdg-open")
         .arg(directory)
-        .status()
+        .spawn()
         .map_err(|error| format!("Could not open {}: {error}", directory.display()))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "xdg-open failed for {} ({status})",
-            directory.display()
-        ))
+    let shared = Arc::new(Mutex::new(ChildWaitState {
+        outcome: None,
+        waker: None,
+    }));
+    let waiter_shared = Arc::clone(&shared);
+    let waiter_directory = directory.to_path_buf();
+    match std::thread::Builder::new()
+        .name("fastconv-xdg-open-waiter".to_owned())
+        .spawn(move || {
+            let outcome = match child.wait() {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(format!(
+                    "xdg-open failed for {} ({status})",
+                    waiter_directory.display()
+                )),
+                Err(error) => Err(format!(
+                    "Could not open {}: {error}",
+                    waiter_directory.display()
+                )),
+            };
+            let waker = {
+                let mut state = lock_child_wait(&waiter_shared);
+                state.outcome = Some(outcome);
+                state.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }) {
+        // Detached by design: the handle is dropped, never joined.
+        Ok(_handle) => Ok(ChildWaitFuture { shared }),
+        Err(error) => Err(format!("Could not start xdg-open waiter: {error}")),
     }
 }
 
@@ -2408,7 +2480,8 @@ fn frames_compression_choices(format: ImageOutputFormat) -> Vec<FramesCompressio
 fn frames_execution_task(observer: GuiExecutionObserver, draft: FramesDraft) -> Task<Message> {
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || draft.execute_with_observer(&observer)).await
+            match crate::blocking::spawn_blocking(move || draft.execute_with_observer(&observer))
+                .await
             {
                 Ok(result) => result,
                 Err(error) => Err(WorkspaceRunError::Failed(format!(
@@ -2424,7 +2497,8 @@ fn frames_execution_task(observer: GuiExecutionObserver, draft: FramesDraft) -> 
 fn stack_execution_task(observer: GuiExecutionObserver, draft: StackDraft) -> Task<Message> {
     Task::perform(
         async move {
-            match tokio::task::spawn_blocking(move || draft.execute_with_observer(&observer)).await
+            match crate::blocking::spawn_blocking(move || draft.execute_with_observer(&observer))
+                .await
             {
                 Ok(result) => result,
                 Err(error) => Err(WorkspaceRunError::Failed(format!(
@@ -2456,7 +2530,7 @@ fn queue_stack_folder(state: &mut Gui, path: PathBuf, seq: u64) -> Task<Message>
     Task::perform(
         async move {
             let display_path = path.clone();
-            let scanned = match tokio::task::spawn_blocking(move || {
+            let scanned = match crate::blocking::spawn_blocking(move || {
                 stack::scan_image_folder_with_limit(&path, stack::MAX_FOLDER_ENTRIES)
             })
             .await
@@ -2611,7 +2685,7 @@ fn queue_frames_folder(state: &mut Gui, path: PathBuf) -> Task<Message> {
     Task::perform(
         async move {
             let display_path = path.clone();
-            let scanned = match tokio::task::spawn_blocking(move || {
+            let scanned = match crate::blocking::spawn_blocking(move || {
                 frames::scan_source_folder_with_limit(&path, frames::MAX_FOLDER_ENTRIES)
             })
             .await
@@ -3983,10 +4057,9 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             };
             Task::perform(
                 async move {
-                    match tokio::task::spawn_blocking(move || open_output_folder(&directory)).await
-                    {
-                        Ok(result) => result,
-                        Err(error) => Err(format!("open folder task failed: {error}")),
+                    match launch_open_output_folder(&directory) {
+                        Ok(future) => future.await,
+                        Err(error) => Err(error),
                     }
                 },
                 Message::OutputFolderOpened,
@@ -8834,13 +8907,18 @@ pub fn run() -> iced::Result {
 /// Returns an error when the window cannot be created or the iced event loop
 /// fails to start.
 pub fn run_with_paths(paths: Vec<PathBuf>) -> iced::Result {
-    iced::application(move || boot_with_paths(paths.clone()), update, view)
+    let result = iced::application(move || boot_with_paths(paths.clone()), update, view)
         .title("fastconv — COSMIC")
         .theme(|_state: &Gui| Theme::custom("fastconv-cosmic", theme::palette()))
         .style(|_state: &Gui, theme_ref: &Theme| theme::application_style(theme_ref))
         .subscription(subscription)
         .window(window_settings())
-        .run()
+        .run();
+    // Drain and join pooled blocking workers before returning, mirroring
+    // the previous tokio runtime drop: in-flight jobs finish (releasing
+    // staging artifacts/reservations) instead of dying at process exit.
+    crate::blocking::shutdown();
+    result
 }
 
 #[cfg(test)]
