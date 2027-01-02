@@ -852,9 +852,38 @@ pub(crate) fn encode_avif_into(request: AvifEncodeRequest<'_>) -> Result<(), Pip
 }
 
 #[cfg(feature = "img-avif-dec")]
-const STILL_AVIF_MEMORY_LIMIT: u64 = 512 * 1024 * 1024;
+// Matches `fc-av1-dec`'s internal 1 GiB frame-buffer cap (`MAX_FRAME_BUFFER_BYTES`),
+// bounding input + output + live decoded frames + tile payloads + scratch together.
+// Single-item stills exceeding this working set are rejected even below 128 MP;
+// tiled grids decode tile-by-tile within the same 1 GiB cap.
+const STILL_AVIF_MEMORY_LIMIT: u64 = 1024 * 1024 * 1024;
 #[cfg(feature = "img-avif-dec")]
 const STILL_AVIF_MAX_PIXELS: u64 = 128 * 1024 * 1024;
+
+#[cfg(feature = "img-avif-dec")]
+#[allow(
+    clippy::ptr_arg,
+    reason = "distinguishes heap-allocated Cow::Owned capacity from zero-copy Cow::Borrowed slices"
+)]
+fn owned_cow_bytes(data: &std::borrow::Cow<'_, [u8]>) -> u64 {
+    match data {
+        std::borrow::Cow::Borrowed(_) => 0,
+        std::borrow::Cow::Owned(buf) => u64::try_from(buf.capacity()).unwrap_or(u64::MAX),
+    }
+}
+
+#[cfg(feature = "img-avif-dec")]
+fn grid_decoder_settings(memory_limit_bytes: u64) -> fc_av1_dec::Settings {
+    // Cropped grid tiles may exceed `grid.output_width x grid.output_height`
+    // (e.g. two 512x512 tiles covering a 1000x100 canvas); bound coded tile
+    // dimensions by `STILL_AVIF_MAX_PIXELS` and enforce the shared byte cap.
+    fc_av1_dec::Settings {
+        threads: 1,
+        max_frame_delay: 1,
+        frame_size_limit: u32::try_from(STILL_AVIF_MAX_PIXELS).unwrap_or(128 * 1024 * 1024),
+        memory_limit_bytes,
+    }
+}
 
 #[cfg(feature = "img-avif-dec")]
 fn avif_decode_error(source: &Path, reason: impl Into<String>) -> PipelineError {
@@ -964,46 +993,310 @@ fn unpremultiply_rgba_pixel(pixel: &mut [u8]) {
 }
 
 #[cfg(feature = "img-avif-dec")]
-fn attach_alpha_to_rgba(
-    source: &Path,
+#[derive(Clone, Copy)]
+struct AlphaView<'a> {
+    frame: &'a fc_av1_dec::Frame,
+    x_off: usize,
+    y_off: usize,
+    /// Active region width/height when sampling a cropped region of a
+    /// full-canvas alpha frame paired with a grid tile.
+    region_w: usize,
+    region_h: usize,
+}
+
+#[cfg(feature = "img-avif-dec")]
+fn alpha_to_native(raw: u16, alpha_bit_depth: u8, limited: bool, target_bit_depth: u8) -> u32 {
+    let target_max = (1_u32 << target_bit_depth) - 1;
+    if limited {
+        let shift = u32::from(alpha_bit_depth.saturating_sub(8));
+        let y_min = 16_u32 << shift;
+        let y_range = 219_u32 << shift;
+        return (u32::from(raw).saturating_sub(y_min) * target_max / y_range).min(target_max);
+    }
+    if alpha_bit_depth == target_bit_depth {
+        return u32::from(raw);
+    }
+    let alpha_max = (1_u32 << alpha_bit_depth) - 1;
+    (u32::from(raw) * target_max + alpha_max / 2) / alpha_max
+}
+
+#[cfg(feature = "img-avif-dec")]
+fn unpremultiply_native_to_u8(sample: u16, alpha_native: u32, max_val: u32, shift: u32) -> u8 {
+    let raw = if alpha_native == 0 || alpha_native >= max_val {
+        u32::from(sample)
+    } else {
+        ((u32::from(sample) * max_val + alpha_native / 2) / alpha_native).min(max_val)
+    };
+    #[allow(
+        clippy::cast_possible_truncation,
+        reason = "raw <= (1 << bit_depth) - 1 so shifting right by bit_depth - 8 fits in u8"
+    )]
+    let out = (raw >> shift) as u8;
+    out
+}
+
+#[cfg(feature = "img-avif-dec")]
+fn read_alpha_sample_native(
     alpha: &fc_av1_dec::Frame,
-    width: usize,
-    height: usize,
-    premultiplied: bool,
-    rgba: &mut [u8],
-) -> Result<(), PipelineError> {
-    let bit_depth = alpha.bit_depth();
+    alpha_bit_depth: u8,
+    limited: bool,
+    x: usize,
+    y: usize,
+    target_bit_depth: u8,
+) -> u32 {
+    let raw = match alpha.planes() {
+        fc_av1_dec::Planes::Depth8(planes) => u16::from(planes.y().row(y)[x]),
+        fc_av1_dec::Planes::Depth16(planes) => planes.y().row(y)[x],
+    };
+    alpha_to_native(raw, alpha_bit_depth, limited, target_bit_depth)
+}
+
+#[cfg(feature = "img-avif-dec")]
+fn validate_alpha_view(source: &Path, alpha: AlphaView<'_>) -> Result<(u8, bool), PipelineError> {
+    let bit_depth = alpha.frame.bit_depth();
     if !matches!(bit_depth, 8 | 10 | 12) {
         return Err(avif_decode_error(
             source,
             format!("unsupported AVIF alpha bit depth {bit_depth}"),
         ));
     }
-    let alpha_w = usize::try_from(alpha.width())
+    let alpha_w = usize::try_from(alpha.frame.width())
         .map_err(|_| avif_decode_error(source, "AVIF alpha width overflows usize"))?;
-    let alpha_h = usize::try_from(alpha.height())
+    let alpha_h = usize::try_from(alpha.frame.height())
         .map_err(|_| avif_decode_error(source, "AVIF alpha height overflows usize"))?;
-    if alpha_w < width || alpha_h < height {
+    let need_w = alpha
+        .x_off
+        .checked_add(alpha.region_w)
+        .ok_or_else(|| avif_decode_error(source, "AVIF alpha region width overflow"))?;
+    let need_h = alpha
+        .y_off
+        .checked_add(alpha.region_h)
+        .ok_or_else(|| avif_decode_error(source, "AVIF alpha region height overflow"))?;
+    if alpha_w < need_w || alpha_h < need_h {
         return Err(avif_decode_error(
             source,
-            format!("AVIF alpha dimensions {alpha_w}x{alpha_h} are smaller than {width}x{height}"),
+            format!("AVIF alpha dimensions {alpha_w}x{alpha_h} are smaller than {need_w}x{need_h}"),
         ));
     }
-    let limited = alpha.color_info().color_range == fc_av1_dec::ColorRange::Limited;
+    Ok((
+        bit_depth,
+        alpha.frame.color_info().color_range == fc_av1_dec::ColorRange::Limited,
+    ))
+}
+
+#[cfg(feature = "img-avif-dec")]
+struct YuvCoeffs {
+    red_from_v: f64,
+    blue_from_u: f64,
+    green_from_v: f64,
+    green_from_u: f64,
+}
+
+#[cfg(feature = "img-avif-dec")]
+fn yuv_coeffs(conversion: crate::avif_anim::ColorConversion) -> YuvCoeffs {
+    let (kr, kb) = match conversion {
+        crate::avif_anim::ColorConversion::Yuv(_, fc_yuv::YuvStandardMatrix::Bt601) => {
+            (0.299_f64, 0.114_f64)
+        }
+        crate::avif_anim::ColorConversion::Yuv(_, fc_yuv::YuvStandardMatrix::Bt709) => {
+            (0.2126_f64, 0.0722_f64)
+        }
+        crate::avif_anim::ColorConversion::Yuv(_, fc_yuv::YuvStandardMatrix::Bt2020) => {
+            (0.2627_f64, 0.0593_f64)
+        }
+        crate::avif_anim::ColorConversion::Yuv(_, fc_yuv::YuvStandardMatrix::Smpte240) => {
+            (0.212_f64, 0.087_f64)
+        }
+        crate::avif_anim::ColorConversion::Yuv(_, fc_yuv::YuvStandardMatrix::Fcc) => {
+            (0.300_f64, 0.110_f64)
+        }
+        crate::avif_anim::ColorConversion::Gbr(_) => (0.0_f64, 0.0_f64),
+    };
+    let kg = 1.0_f64 - kr - kb;
+    YuvCoeffs {
+        red_from_v: 2.0_f64 * (1.0_f64 - kr),
+        blue_from_u: 2.0_f64 * (1.0_f64 - kb),
+        green_from_v: -2.0_f64 * kr * (1.0_f64 - kr) / kg,
+        green_from_u: -2.0_f64 * kb * (1.0_f64 - kb) / kg,
+    }
+}
+
+#[cfg(feature = "img-avif-dec")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "native-depth GBR/YUV decoding, alpha scaling, unpremultiplication, and 8-bit downshift share one validated row pass"
+)]
+fn convert_depth16_premultiplied_rgba(
+    source: &Path,
+    frame: &fc_av1_dec::Frame,
+    alpha: AlphaView<'_>,
+    conversion: crate::avif_anim::ColorConversion,
+    rgba: &mut [u8],
+) -> Result<(), PipelineError> {
+    let (alpha_bit_depth, alpha_limited) = validate_alpha_view(source, alpha)?;
+    let width = usize::try_from(frame.width())
+        .map_err(|_| avif_decode_error(source, "AVIF width overflows usize"))?;
+    let height = usize::try_from(frame.height())
+        .map_err(|_| avif_decode_error(source, "AVIF height overflows usize"))?;
+    let bit_depth = frame.bit_depth();
+    let layout = frame.pixel_layout();
+    let fc_av1_dec::Planes::Depth16(planes) = frame.planes() else {
+        return Err(avif_decode_error(
+            source,
+            "expected high-bit-depth AVIF planes for native unpremultiply",
+        ));
+    };
+    let y_view = planes.y();
+    let u_view = planes.u();
+    let v_view = planes.v();
+    if matches!(conversion, crate::avif_anim::ColorConversion::Gbr(_))
+        && layout != fc_av1_dec::PixelLayout::I444
+    {
+        return Err(avif_decode_error(
+            source,
+            "AVIF identity matrix requires 4:4:4 chroma sampling",
+        ));
+    }
+    if layout != fc_av1_dec::PixelLayout::I400 && (u_view.is_none() || v_view.is_none()) {
+        return Err(avif_decode_error(source, "AVIF missing U/V plane"));
+    }
+    let shift = u32::from(bit_depth.saturating_sub(8));
+    let max_val = (1_u32 << bit_depth) - 1;
+    let max_f = f64::from(max_val);
+    let y_min_f = f64::from(16_u32 << shift);
+    let y_range_f = f64::from(219_u32 << shift);
+    let uv_mid_f = f64::from(128_u32 << shift);
+    let uv_range_f = f64::from(224_u32 << shift);
     let row_bytes = width
         .checked_mul(4)
         .ok_or_else(|| avif_decode_error(source, "AVIF RGBA row size overflow"))?;
-    match alpha.planes() {
+    let active_w = alpha.region_w.min(width);
+    let active_h = alpha.region_h.min(height);
+    let (sub_x, sub_y) = match layout {
+        fc_av1_dec::PixelLayout::I420 => (1_usize, 1_usize),
+        fc_av1_dec::PixelLayout::I422 => (1_usize, 0_usize),
+        fc_av1_dec::PixelLayout::I400 | fc_av1_dec::PixelLayout::I444 => (0_usize, 0_usize),
+    };
+    let coeffs = yuv_coeffs(conversion);
+    let clamp_sample = |value: f64| -> u16 {
+        #[allow(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            reason = "clamped explicitly to 0.0..=max_f where max_f <= 4095.0"
+        )]
+        let out = (value * max_f).round().clamp(0.0, max_f) as u16;
+        out
+    };
+
+    for row_idx in 0..active_h {
+        let start = row_idx.saturating_mul(row_bytes);
+        let Some(dst_row) = rgba.get_mut(start..start.saturating_add(row_bytes)) else {
+            return Err(avif_decode_error(source, "AVIF RGBA buffer too small"));
+        };
+        let y_row = y_view.row(row_idx);
+        let u_row = u_view.as_ref().map(|view| view.row(row_idx >> sub_y));
+        let v_row = v_view.as_ref().map(|view| view.row(row_idx >> sub_y));
+        for (col_idx, px) in dst_row
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .take(active_w)
+            .enumerate()
+        {
+            let a_native = read_alpha_sample_native(
+                alpha.frame,
+                alpha_bit_depth,
+                alpha_limited,
+                alpha.x_off + col_idx,
+                alpha.y_off + row_idx,
+                bit_depth,
+            );
+            let (red, green, blue) = match conversion {
+                crate::avif_anim::ColorConversion::Gbr(_) => {
+                    let green = y_row[col_idx];
+                    let blue = u_row.map_or(green, |row| row[col_idx]);
+                    let red = v_row.map_or(green, |row| row[col_idx]);
+                    (red, green, blue)
+                }
+                crate::avif_anim::ColorConversion::Yuv(range, _) => {
+                    let y_val = f64::from(y_row[col_idx]);
+                    let (y_norm, u_norm, v_norm) = if layout == fc_av1_dec::PixelLayout::I400 {
+                        let yn = if range == fc_yuv::YuvRange::Limited {
+                            (y_val - y_min_f) / y_range_f
+                        } else {
+                            y_val / max_f
+                        };
+                        (yn, 0.0_f64, 0.0_f64)
+                    } else {
+                        let cx = col_idx >> sub_x;
+                        let u_val = f64::from(u_row.map_or(0, |row| row[cx]));
+                        let v_val = f64::from(v_row.map_or(0, |row| row[cx]));
+                        if range == fc_yuv::YuvRange::Limited {
+                            (
+                                (y_val - y_min_f) / y_range_f,
+                                (u_val - uv_mid_f) / uv_range_f,
+                                (v_val - uv_mid_f) / uv_range_f,
+                            )
+                        } else {
+                            (
+                                y_val / max_f,
+                                (u_val - uv_mid_f) / max_f,
+                                (v_val - uv_mid_f) / max_f,
+                            )
+                        }
+                    };
+                    (
+                        clamp_sample(coeffs.red_from_v.mul_add(v_norm, y_norm)),
+                        clamp_sample(
+                            coeffs
+                                .green_from_u
+                                .mul_add(u_norm, coeffs.green_from_v.mul_add(v_norm, y_norm)),
+                        ),
+                        clamp_sample(coeffs.blue_from_u.mul_add(u_norm, y_norm)),
+                    )
+                }
+            };
+            px[0] = unpremultiply_native_to_u8(red, a_native, max_val, shift);
+            px[1] = unpremultiply_native_to_u8(green, a_native, max_val, shift);
+            px[2] = unpremultiply_native_to_u8(blue, a_native, max_val, shift);
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "a_native <= (1 << bit_depth) - 1 so shifting right by bit_depth - 8 fits in u8"
+            )]
+            let a_u8 = (a_native >> shift) as u8;
+            px[3] = a_u8;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "img-avif-dec")]
+fn attach_alpha_to_rgba(
+    source: &Path,
+    alpha: AlphaView<'_>,
+    width: usize,
+    height: usize,
+    premultiplied: bool,
+    rgba: &mut [u8],
+) -> Result<(), PipelineError> {
+    let (bit_depth, limited) = validate_alpha_view(source, alpha)?;
+    let row_bytes = width
+        .checked_mul(4)
+        .ok_or_else(|| avif_decode_error(source, "AVIF RGBA row size overflow"))?;
+    let active_w = alpha.region_w.min(width);
+    let active_h = alpha.region_h.min(height);
+    match alpha.frame.planes() {
         fc_av1_dec::Planes::Depth8(planes) => {
             let y_view = planes.y();
-            for (row_idx, src_row) in y_view.rows().take(height).enumerate() {
+            for row_idx in 0..active_h {
+                let src_row = y_view.row(alpha.y_off + row_idx);
                 let start = row_idx.saturating_mul(row_bytes);
                 let Some(dst_row) = rgba.get_mut(start..start.saturating_add(row_bytes)) else {
                     return Err(avif_decode_error(source, "AVIF RGBA buffer too small"));
                 };
-                for (&a_raw, px) in src_row
+                for (&a_raw, px) in src_row[alpha.x_off..]
                     .iter()
-                    .take(width)
+                    .take(active_w)
                     .zip(dst_row.as_chunks_mut::<4>().0)
                 {
                     px[3] = if limited {
@@ -1019,14 +1312,15 @@ fn attach_alpha_to_rgba(
         }
         fc_av1_dec::Planes::Depth16(planes) => {
             let y_view = planes.y();
-            for (row_idx, src_row) in y_view.rows().take(height).enumerate() {
+            for row_idx in 0..active_h {
+                let src_row = y_view.row(alpha.y_off + row_idx);
                 let start = row_idx.saturating_mul(row_bytes);
                 let Some(dst_row) = rgba.get_mut(start..start.saturating_add(row_bytes)) else {
                     return Err(avif_decode_error(source, "AVIF RGBA buffer too small"));
                 };
-                for (&a_raw, px) in src_row
+                for (&a_raw, px) in src_row[alpha.x_off..]
                     .iter()
-                    .take(width)
+                    .take(active_w)
                     .zip(dst_row.as_chunks_mut::<4>().0)
                 {
                     px[3] = if limited {
@@ -1069,6 +1363,28 @@ struct StillYuvScratch {
 }
 
 #[cfg(feature = "img-avif-dec")]
+impl StillYuvScratch {
+    fn capacity_bytes(&self) -> u64 {
+        let cap = self
+            .y
+            .capacity()
+            .saturating_add(self.u.capacity())
+            .saturating_add(self.v.capacity())
+            .saturating_add(self.tile_rgb.capacity());
+        u64::try_from(cap).unwrap_or(u64::MAX)
+    }
+
+    fn yuv_capacity_bytes(&self) -> u64 {
+        let cap = self
+            .y
+            .capacity()
+            .saturating_add(self.u.capacity())
+            .saturating_add(self.v.capacity());
+        u64::try_from(cap).unwrap_or(u64::MAX)
+    }
+}
+
+#[cfg(feature = "img-avif-dec")]
 fn reserve_still_output(
     source: &Path,
     file_bytes_len: usize,
@@ -1108,7 +1424,7 @@ fn reserve_still_output(
     if projected > STILL_AVIF_MEMORY_LIMIT {
         return Err(avif_decode_error(
             source,
-            "AVIF input and output buffers exceed the 512 MiB memory limit",
+            "AVIF input and output buffers exceed the 1 GiB memory limit",
         ));
     }
     ensure_buffer_len(source, pixel_buf, expected_len, "AVIF pixel buffer")?;
@@ -1118,13 +1434,13 @@ fn reserve_still_output(
 #[allow(
     clippy::too_many_arguments,
     clippy::too_many_lines,
-    reason = "compact planar conversion, optional alpha attachment and premultiply share one validated pass"
+    reason = "compact planar conversion, optional alpha attachment and native-precision unpremultiply share one validated pass"
 )]
 #[cfg(feature = "img-avif-dec")]
 fn convert_still_frame_into(
     source: &Path,
     frame: &fc_av1_dec::Frame,
-    alpha_frame: Option<&fc_av1_dec::Frame>,
+    alpha_view: Option<AlphaView<'_>>,
     premultiplied: bool,
     channels: usize,
     external_live_bytes: u64,
@@ -1173,6 +1489,15 @@ fn convert_still_frame_into(
     }
     let color = frame.color_info();
     let conversion = crate::avif_anim::color_params(color.matrix_coefficients, color.color_range)?;
+    let out_slice = &mut dst[..expected_len];
+    if channels == 4
+        && premultiplied
+        && bit_depth > 8
+        && let Some(alpha) = alpha_view
+    {
+        convert_depth16_premultiplied_rgba(source, frame, alpha, conversion, out_slice)?;
+        return Ok((width, height, expected_len));
+    }
     let layout = frame.pixel_layout();
     let (cw, ch) = match layout {
         fc_av1_dec::PixelLayout::I400 => (0_usize, 0_usize),
@@ -1188,9 +1513,15 @@ fn convert_still_frame_into(
     let uv_len = uv_stride
         .checked_mul(ch)
         .ok_or_else(|| avif_decode_error(source, "AVIF chroma scratch size overflow"))?;
-    let scratch_bytes = u64::try_from(y_len)
+    let scratch_bytes = u64::try_from(y_len.max(scratch.y.capacity()))
         .unwrap_or(u64::MAX)
-        .checked_add(u64::try_from(uv_len).unwrap_or(u64::MAX).saturating_mul(2))
+        .checked_add(
+            u64::try_from(uv_len.max(scratch.u.capacity()))
+                .unwrap_or(u64::MAX)
+                .saturating_add(
+                    u64::try_from(uv_len.max(scratch.v.capacity())).unwrap_or(u64::MAX),
+                ),
+        )
         .ok_or_else(|| avif_decode_error(source, "AVIF scratch budget overflow"))?;
     let total = external_live_bytes
         .checked_add(scratch_bytes)
@@ -1198,7 +1529,7 @@ fn convert_still_frame_into(
     if total > STILL_AVIF_MEMORY_LIMIT {
         return Err(avif_decode_error(
             source,
-            "AVIF conversion scratch exceeds the 512 MiB memory limit",
+            "AVIF conversion scratch exceeds the 1 GiB memory limit",
         ));
     }
     ensure_buffer_len(source, &mut scratch.y, y_len, "AVIF luma scratch")?;
@@ -1254,7 +1585,6 @@ fn convert_still_frame_into(
         .map_err(|_| avif_decode_error(source, "AVIF chroma stride overflow"))?;
     let dst_stride_u32 = u32::try_from(dst_stride_usize)
         .map_err(|_| avif_decode_error(source, "AVIF output stride overflow"))?;
-    let out_slice = &mut dst[..expected_len];
     let converted = match conversion {
         crate::avif_anim::ColorConversion::Gbr(range) => {
             if layout != fc_av1_dec::PixelLayout::I444 {
@@ -1350,7 +1680,7 @@ fn convert_still_frame_into(
         avif_decode_error(source, format!("AVIF colour conversion failed: {err}"))
     })?;
     if channels == 4
-        && let Some(alpha) = alpha_frame
+        && let Some(alpha) = alpha_view
     {
         attach_alpha_to_rgba(source, alpha, w, h, premultiplied, out_slice)?;
     }
@@ -1385,6 +1715,14 @@ fn decode_avif_grid_into(
             "AVIF alpha grid geometry does not match color grid",
         ));
     }
+    // Surplus capacity retained from an earlier, larger decode must not make a
+    // smaller AVIF fail admission against the shared 1 GiB budget.
+    let canvas_bound = u64::from(grid.output_width)
+        .saturating_mul(u64::from(grid.output_height))
+        .saturating_mul(u64::try_from(channels).unwrap_or(4));
+    if u64::try_from(pixel_buf.capacity()).unwrap_or(u64::MAX) > canvas_bound {
+        *pixel_buf = Vec::new();
+    }
     let expected_len = reserve_still_output(
         source,
         file_bytes_len,
@@ -1408,29 +1746,63 @@ fn decode_avif_grid_into(
         .unwrap_or(u64::MAX)
         .checked_add(u64::try_from(pixel_buf.capacity()).unwrap_or(u64::MAX))
         .ok_or_else(|| avif_decode_error(source, "AVIF memory budget overflow"))?;
-    let remaining = STILL_AVIF_MEMORY_LIMIT
-        .checked_sub(base_live)
-        .ok_or_else(|| avif_decode_error(source, "AVIF grid exceeds the 512 MiB memory limit"))?;
-    let decoder_budget = if has_alpha { remaining / 2 } else { remaining };
-    if decoder_budget == 0 {
-        return Err(avif_decode_error(
-            source,
-            "no memory budget remains for AVIF grid decoder",
-        ));
-    }
-    let mut decoder = fc_av1_dec::Decoder::with_settings(still_decoder_settings(
-        grid.output_width,
-        grid.output_height,
-        decoder_budget,
-    ))
-    .map_err(|err| avif_decode_error(source, format!("failed to create AV1 decoder: {err}")))?;
-
     let mut color_tiles = parser
-        .grid_tiles()
+        .grid_tiles_with_live(base_live)
         .map_err(|err| avif_decode_error(source, format!("invalid AVIF grid: {err}")))?;
     let mut alpha_tiles = parser
-        .alpha_grid_tiles()
+        .alpha_grid_tiles_with_live(base_live.saturating_add(color_tiles.retained_bytes()))
         .map_err(|err| avif_decode_error(source, format!("invalid AVIF alpha grid: {err}")))?;
+    let iters_live = base_live
+        .checked_add(color_tiles.retained_bytes())
+        .and_then(|v| {
+            v.checked_add(
+                alpha_tiles
+                    .as_ref()
+                    .map_or(0, fc_avif_parse::GridTiles::retained_bytes),
+            )
+        })
+        .ok_or_else(|| avif_decode_error(source, "AVIF memory budget overflow"))?;
+    let single_alpha_frame = if has_alpha && alpha_grid.is_none() {
+        let alpha_data = parser
+            .alpha_data_with_live(iters_live)
+            .map_err(|err| avif_decode_error(source, format!("invalid AVIF alpha item: {err}")))?
+            .ok_or_else(|| avif_decode_error(source, "missing AVIF alpha payload"))?;
+        let alpha_budget = STILL_AVIF_MEMORY_LIMIT
+            .checked_sub(iters_live.saturating_add(owned_cow_bytes(&alpha_data)))
+            .filter(|&b| b > 0)
+            .ok_or_else(|| {
+                avif_decode_error(
+                    source,
+                    "no memory budget remains for AVIF grid alpha decoder",
+                )
+            })?;
+        let mut alpha_decoder = fc_av1_dec::Decoder::with_settings(grid_decoder_settings(
+            alpha_budget,
+        ))
+        .map_err(|err| avif_decode_error(source, format!("failed to create AV1 decoder: {err}")))?;
+        let frame = decode_still_av1_item(&mut alpha_decoder, &alpha_data, source, "alpha frame")?;
+        drop(alpha_decoder);
+        drop(alpha_data);
+        let alpha_w = usize::try_from(frame.width())
+            .map_err(|_| avif_decode_error(source, "AVIF alpha width overflows usize"))?;
+        let alpha_h = usize::try_from(frame.height())
+            .map_err(|_| avif_decode_error(source, "AVIF alpha height overflows usize"))?;
+        if alpha_w < out_w || alpha_h < out_h {
+            return Err(avif_decode_error(
+                source,
+                format!(
+                    "AVIF alpha dimensions {alpha_w}x{alpha_h} are smaller than {out_w}x{out_h}"
+                ),
+            ));
+        }
+        Some(frame)
+    } else {
+        None
+    };
+    let single_alpha_bytes = single_alpha_frame
+        .as_ref()
+        .map_or(0, fc_av1_dec::Frame::allocated_bytes);
+
     let mut scratch = StillYuvScratch::default();
     let mut tile_dims: Option<(u32, u32)> = None;
     let out_row_bytes = out_w
@@ -1438,30 +1810,80 @@ fn decode_avif_grid_into(
         .ok_or_else(|| avif_decode_error(source, "AVIF grid row stride overflow"))?;
 
     for tile_idx in 0..expected_tiles {
+        let color_live_base = iters_live
+            .checked_add(scratch.capacity_bytes())
+            .and_then(|v| v.checked_add(single_alpha_bytes))
+            .ok_or_else(|| avif_decode_error(source, "AVIF memory budget overflow"))?;
         let color_bytes = color_tiles
-            .next()
+            .next_with_live(color_live_base)
             .ok_or_else(|| avif_decode_error(source, "AVIF grid ended before rows*cols tiles"))?
             .map_err(|err| avif_decode_error(source, format!("invalid AVIF grid tile: {err}")))?;
-        let color_frame = decode_still_av1_item(&mut decoder, &color_bytes, source, "grid tile")?;
+        let color_budget = STILL_AVIF_MEMORY_LIMIT
+            .checked_sub(color_live_base.saturating_add(owned_cow_bytes(&color_bytes)))
+            .filter(|&b| b > 0)
+            .ok_or_else(|| {
+                avif_decode_error(
+                    source,
+                    "no memory budget remains for AVIF grid tile decoder",
+                )
+            })?;
+        let mut color_decoder = fc_av1_dec::Decoder::with_settings(grid_decoder_settings(
+            color_budget,
+        ))
+        .map_err(|err| avif_decode_error(source, format!("failed to create AV1 decoder: {err}")))?;
+        let color_frame =
+            decode_still_av1_item(&mut color_decoder, &color_bytes, source, "grid tile")?;
+        drop(color_decoder);
+        // Release the owned tile payload before the alpha iterator can allocate its own.
+        drop(color_bytes);
+        let color_frame_bytes = color_frame.allocated_bytes();
+
         let alpha_frame = if let Some(iter) = alpha_tiles.as_mut() {
+            let alpha_live_base = color_live_base
+                .checked_add(color_frame_bytes)
+                .ok_or_else(|| avif_decode_error(source, "AVIF memory budget overflow"))?;
             let alpha_bytes = iter
-                .next()
+                .next_with_live(alpha_live_base)
                 .ok_or_else(|| {
                     avif_decode_error(source, "AVIF alpha grid ended before rows*cols tiles")
                 })?
                 .map_err(|err| {
                     avif_decode_error(source, format!("invalid AVIF alpha grid tile: {err}"))
                 })?;
-            Some(decode_still_av1_item(
-                &mut decoder,
-                &alpha_bytes,
-                source,
-                "alpha grid tile",
-            )?)
+            let alpha_budget = STILL_AVIF_MEMORY_LIMIT
+                .checked_sub(alpha_live_base.saturating_add(owned_cow_bytes(&alpha_bytes)))
+                .filter(|&b| b > 0)
+                .ok_or_else(|| {
+                    avif_decode_error(
+                        source,
+                        "no memory budget remains for AVIF alpha grid tile decoder",
+                    )
+                })?;
+            let mut alpha_decoder =
+                fc_av1_dec::Decoder::with_settings(grid_decoder_settings(alpha_budget)).map_err(
+                    |err| avif_decode_error(source, format!("failed to create AV1 decoder: {err}")),
+                )?;
+            let frame =
+                decode_still_av1_item(&mut alpha_decoder, &alpha_bytes, source, "alpha grid tile")?;
+            drop(alpha_decoder);
+            drop(alpha_bytes);
+            Some(frame)
         } else {
             None
         };
         let (tile_width, tile_height) = (color_frame.width(), color_frame.height());
+        if let Some(alpha) = alpha_frame.as_ref()
+            && (alpha.width(), alpha.height()) != (tile_width, tile_height)
+        {
+            return Err(avif_decode_error(
+                source,
+                format!(
+                    "AVIF alpha grid tile dimensions {}x{} do not match color tile dimensions {tile_width}x{tile_height}",
+                    alpha.width(),
+                    alpha.height()
+                ),
+            ));
+        }
         let tile_w = usize::try_from(tile_width)
             .map_err(|_| avif_decode_error(source, "AVIF tile width overflows usize"))?;
         let tile_h = usize::try_from(tile_height)
@@ -1503,32 +1925,69 @@ fn decode_avif_grid_into(
         let tile_len = tile_row_bytes
             .checked_mul(tile_h)
             .ok_or_else(|| avif_decode_error(source, "AVIF tile buffer size overflow"))?;
-        let tile_live_est = base_live
-            .checked_add(
-                u64::try_from(tile_len.max(scratch.tile_rgb.capacity())).unwrap_or(u64::MAX),
-            )
+        let alpha_tile_bytes = alpha_frame
+            .as_ref()
+            .map_or(0, fc_av1_dec::Frame::allocated_bytes);
+        let tile_live_est = iters_live
+            .checked_add(single_alpha_bytes)
+            .and_then(|v| v.checked_add(color_frame_bytes))
+            .and_then(|v| v.checked_add(alpha_tile_bytes))
+            .and_then(|v| v.checked_add(scratch.yuv_capacity_bytes()))
+            .and_then(|v| {
+                v.checked_add(
+                    u64::try_from(tile_len.max(scratch.tile_rgb.capacity())).unwrap_or(u64::MAX),
+                )
+            })
             .ok_or_else(|| avif_decode_error(source, "AVIF tile memory budget overflow"))?;
         if tile_live_est > STILL_AVIF_MEMORY_LIMIT {
             return Err(avif_decode_error(
                 source,
-                "AVIF grid tile scratch exceeds the 512 MiB memory limit",
+                "AVIF grid tile scratch exceeds the 1 GiB memory limit",
             ));
         }
         ensure_buffer_len(source, &mut scratch.tile_rgb, tile_len, "AVIF tile buffer")?;
-        let tile_live = base_live
-            .checked_add(u64::try_from(scratch.tile_rgb.capacity()).unwrap_or(u64::MAX))
+        let tile_live = iters_live
+            .checked_add(single_alpha_bytes)
+            .and_then(|v| v.checked_add(color_frame_bytes))
+            .and_then(|v| v.checked_add(alpha_tile_bytes))
+            .and_then(|v| {
+                v.checked_add(u64::try_from(scratch.tile_rgb.capacity()).unwrap_or(u64::MAX))
+            })
             .ok_or_else(|| avif_decode_error(source, "AVIF tile memory budget overflow"))?;
         if tile_live > STILL_AVIF_MEMORY_LIMIT {
             return Err(avif_decode_error(
                 source,
-                "AVIF grid tile scratch exceeds the 512 MiB memory limit",
+                "AVIF grid tile scratch exceeds the 1 GiB memory limit",
             ));
         }
+        let row = tile_idx / cols;
+        let col = tile_idx % cols;
+        let dst_x = col.saturating_mul(tile_w);
+        let dst_y = row.saturating_mul(tile_h);
+        let copy_w = tile_w.min(out_w - dst_x);
+        let copy_h = tile_h.min(out_h - dst_y);
+        let alpha_view = if let Some(ref alpha) = alpha_frame {
+            Some(AlphaView {
+                frame: alpha,
+                x_off: 0,
+                y_off: 0,
+                region_w: tile_w,
+                region_h: tile_h,
+            })
+        } else {
+            single_alpha_frame.as_ref().map(|alpha| AlphaView {
+                frame: alpha,
+                x_off: dst_x,
+                y_off: dst_y,
+                region_w: copy_w,
+                region_h: copy_h,
+            })
+        };
         let mut tile_buf = std::mem::take(&mut scratch.tile_rgb);
         let convert_res = convert_still_frame_into(
             source,
             &color_frame,
-            alpha_frame.as_ref(),
+            alpha_view,
             premultiplied,
             channels,
             tile_live,
@@ -1538,12 +1997,7 @@ fn decode_avif_grid_into(
         scratch.tile_rgb = tile_buf;
         convert_res?;
 
-        let row = tile_idx / cols;
-        let col = tile_idx % cols;
-        let dst_x = col.saturating_mul(tile_w);
-        let dst_y = row.saturating_mul(tile_h);
-        let copy_h = tile_h.min(out_h - dst_y);
-        let copy_bytes = tile_w.min(out_w - dst_x).saturating_mul(channels);
+        let copy_bytes = copy_w.saturating_mul(channels);
         let dst_x_bytes = dst_x.saturating_mul(channels);
         for y in 0..copy_h {
             let src_off = y.saturating_mul(tile_row_bytes);
@@ -1555,39 +2009,28 @@ fn decode_avif_grid_into(
                 .copy_from_slice(&scratch.tile_rgb[src_off..src_off + copy_bytes]);
         }
     }
-    if color_tiles.next().is_some() {
+    if color_tiles.next_with_live(iters_live).is_some() {
         return Err(avif_decode_error(
             source,
             "AVIF grid carries more tiles than rows*cols",
         ));
     }
     if let Some(iter) = alpha_tiles.as_mut()
-        && iter.next().is_some()
+        && iter.next_with_live(iters_live).is_some()
     {
         return Err(avif_decode_error(
             source,
             "AVIF alpha grid carries more tiles than rows*cols",
         ));
     }
-    if has_alpha && alpha_grid.is_none() {
-        let alpha_data = parser
-            .alpha_data()
-            .map_err(|err| avif_decode_error(source, format!("invalid AVIF alpha item: {err}")))?
-            .ok_or_else(|| avif_decode_error(source, "missing AVIF alpha payload"))?;
-        let alpha_frame = decode_still_av1_item(&mut decoder, alpha_data, source, "alpha frame")?;
-        attach_alpha_to_rgba(
-            source,
-            &alpha_frame,
-            out_w,
-            out_h,
-            premultiplied,
-            &mut pixel_buf[..expected_len],
-        )?;
-    }
     Ok((grid.output_width, grid.output_height, expected_len))
 }
 
 #[cfg(feature = "img-avif-dec")]
+#[allow(
+    clippy::too_many_lines,
+    reason = "single-item decode sequences primary, optional alpha, budget accounting, and conversion in one pass"
+)]
 fn decode_single_still_avif(
     source: &Path,
     file_bytes_len: usize,
@@ -1610,24 +2053,20 @@ fn decode_single_still_avif(
         cap_w = cap_w.max(alpha_meta.max_frame_width.get());
         cap_h = cap_h.max(alpha_meta.max_frame_height.get());
     }
-    let primary_data = parser
-        .primary_data()
-        .map_err(|err| avif_decode_error(source, format!("invalid AVIF primary item: {err}")))?;
-    let alpha_data = if has_alpha {
-        parser
-            .alpha_data()
-            .map_err(|err| avif_decode_error(source, format!("invalid AVIF alpha item: {err}")))?
-    } else {
-        None
-    };
+    // Release surplus capacity retained from an earlier, larger decode so a
+    // smaller still AVIF is never rejected by stale buffer capacity.
+    let output_bound = u64::from(cap_w)
+        .saturating_mul(u64::from(cap_h))
+        .saturating_mul(u64::try_from(channels).unwrap_or(4));
+    if u64::try_from(pixel_buf.capacity()).unwrap_or(u64::MAX) > output_bound {
+        *pixel_buf = Vec::new();
+    }
     let reserved_in_out = u64::try_from(file_bytes_len)
         .unwrap_or(u64::MAX)
         .checked_add(
-            u64::try_from(pixel_buf.capacity()).unwrap_or(u64::MAX).max(
-                u64::from(cap_w)
-                    .saturating_mul(u64::from(cap_h))
-                    .saturating_mul(u64::try_from(channels).unwrap_or(4)),
-            ),
+            u64::try_from(pixel_buf.capacity())
+                .unwrap_or(u64::MAX)
+                .max(output_bound),
         )
         .ok_or_else(|| avif_decode_error(source, "AVIF memory budget overflow"))?;
     let remaining = STILL_AVIF_MEMORY_LIMIT
@@ -1635,29 +2074,53 @@ fn decode_single_still_avif(
         .ok_or_else(|| {
             avif_decode_error(
                 source,
-                "AVIF input and output exceed the 512 MiB memory limit",
+                "AVIF input and output exceed the 1 GiB memory limit",
             )
         })?;
-    let decoder_budget = if has_alpha { remaining / 2 } else { remaining };
-    if decoder_budget == 0 {
-        return Err(avif_decode_error(
-            source,
-            "no memory budget remains for AVIF decoder",
-        ));
-    }
-    let mut decoder =
-        fc_av1_dec::Decoder::with_settings(still_decoder_settings(cap_w, cap_h, decoder_budget))
-            .map_err(|err| {
-                avif_decode_error(source, format!("failed to create AV1 decoder: {err}"))
+    let primary_data = parser
+        .primary_data_with_live(reserved_in_out)
+        .map_err(|err| avif_decode_error(source, format!("invalid AVIF primary item: {err}")))?;
+    // Give the primary decode the full remaining budget (alpha does not exist yet).
+    let primary_decoder_budget = remaining
+        .checked_sub(owned_cow_bytes(&primary_data))
+        .filter(|&b| b > 0)
+        .ok_or_else(|| avif_decode_error(source, "no memory budget remains for AVIF decoder"))?;
+    let mut decoder = fc_av1_dec::Decoder::with_settings(still_decoder_settings(
+        cap_w,
+        cap_h,
+        primary_decoder_budget,
+    ))
+    .map_err(|err| avif_decode_error(source, format!("failed to create AV1 decoder: {err}")))?;
+    let primary_frame =
+        decode_still_av1_item(&mut decoder, &primary_data, source, "primary frame")?;
+    drop(decoder);
+    drop(primary_data);
+    let primary_live = primary_frame.allocated_bytes();
+
+    let alpha_frame = if has_alpha {
+        let alpha_live_base = reserved_in_out
+            .checked_add(primary_live)
+            .ok_or_else(|| avif_decode_error(source, "AVIF memory budget overflow"))?;
+        let alpha_data = parser
+            .alpha_data_with_live(alpha_live_base)
+            .map_err(|err| avif_decode_error(source, format!("invalid AVIF alpha item: {err}")))?
+            .ok_or_else(|| avif_decode_error(source, "missing AVIF alpha payload"))?;
+        let alpha_decoder_budget = STILL_AVIF_MEMORY_LIMIT
+            .checked_sub(alpha_live_base.saturating_add(owned_cow_bytes(&alpha_data)))
+            .filter(|&b| b > 0)
+            .ok_or_else(|| {
+                avif_decode_error(source, "no memory budget remains for AVIF alpha decoder")
             })?;
-    let primary_frame = decode_still_av1_item(&mut decoder, primary_data, source, "primary frame")?;
-    let alpha_frame = if let Some(data) = alpha_data {
-        Some(decode_still_av1_item(
-            &mut decoder,
-            data,
-            source,
-            "alpha frame",
-        )?)
+        let mut alpha_decoder = fc_av1_dec::Decoder::with_settings(still_decoder_settings(
+            cap_w,
+            cap_h,
+            alpha_decoder_budget,
+        ))
+        .map_err(|err| avif_decode_error(source, format!("failed to create AV1 decoder: {err}")))?;
+        let frame = decode_still_av1_item(&mut alpha_decoder, &alpha_data, source, "alpha frame")?;
+        drop(alpha_decoder);
+        drop(alpha_data);
+        Some(frame)
     } else {
         None
     };
@@ -1669,15 +2132,27 @@ fn decode_single_still_avif(
         channels,
         pixel_buf,
     )?;
+    let alpha_live = alpha_frame
+        .as_ref()
+        .map_or(0, fc_av1_dec::Frame::allocated_bytes);
     let external_live = u64::try_from(file_bytes_len)
         .unwrap_or(u64::MAX)
         .checked_add(u64::try_from(pixel_buf.capacity()).unwrap_or(u64::MAX))
+        .and_then(|v| v.checked_add(primary_live))
+        .and_then(|v| v.checked_add(alpha_live))
         .ok_or_else(|| avif_decode_error(source, "AVIF memory budget overflow"))?;
+    let alpha_view = alpha_frame.as_ref().map(|frame| AlphaView {
+        frame,
+        x_off: 0,
+        y_off: 0,
+        region_w: usize::try_from(primary_frame.width()).unwrap_or(usize::MAX),
+        region_h: usize::try_from(primary_frame.height()).unwrap_or(usize::MAX),
+    });
     let mut scratch = StillYuvScratch::default();
     convert_still_frame_into(
         source,
         &primary_frame,
-        alpha_frame.as_ref(),
+        alpha_view,
         premultiplied,
         channels,
         external_live,
@@ -1689,6 +2164,13 @@ fn decode_single_still_avif(
 #[cfg(feature = "img-avif-dec")]
 /// Decodes a still AVIF (single item or grid, 8/10/12-bit, optional alpha)
 /// into `pixel_buf`, reusing its allocation when large enough.
+///
+/// The container pixel cap is 128 MP, while the unified still-AVIF working set
+/// (source bytes, output buffer, decoded frames, tile payloads, and conversion
+/// scratch) is capped at 1 GiB to match `fc-av1-dec`'s internal frame-buffer
+/// cap. Single-item stills exceeding that 1 GiB working set fail with an
+/// explicit memory-limit error; tiled grids decode tile-by-tile under the same
+/// 1 GiB cap.
 pub(crate) fn decode_avif_slice_into(
     source: &Path,
     file_bytes: &[u8],
@@ -2631,15 +3113,114 @@ mod tests {
     fn grid_rejects_mismatched_tiles_and_outside_output() -> Result<(), PipelineError> {
         let small = encode_solid_av1(16, 16, [200, 0, 0], false)?;
         let big = encode_solid_av1(32, 32, [0, 200, 0], false)?;
-        let mismatch = build_grid_avif(1, 2, 48, 16, &[small.clone(), big], None, None);
+        // Put 32x32 first so coverage/outside checks pass and decoding reaches
+        // the second 16x16 tile's dimension-mismatch check.
+        let mismatch = build_grid_avif(1, 2, 48, 16, &[big, small.clone()], None, None);
+        let mismatch_err =
+            decode_avif_slice_into(Path::new("mismatch.avif"), &mismatch, &mut Vec::new())
+                .err()
+                .ok_or_else(|| {
+                    avif_decode_error(Path::new("mismatch.avif"), "expected tile mismatch error")
+                })?;
         assert!(
-            decode_avif_slice_into(Path::new("mismatch.avif"), &mismatch, &mut Vec::new()).is_err()
+            mismatch_err.to_string().contains("do not match 32x32"),
+            "unexpected mismatch error: {mismatch_err}"
         );
         let outside = build_grid_avif(1, 2, 16, 16, &[small.clone(), small], None, None);
+        let outside_err =
+            decode_avif_slice_into(Path::new("outside.avif"), &outside, &mut Vec::new())
+                .err()
+                .ok_or_else(|| {
+                    avif_decode_error(Path::new("outside.avif"), "expected outside-output error")
+                })?;
         assert!(
-            decode_avif_slice_into(Path::new("outside.avif"), &outside, &mut Vec::new()).is_err()
+            outside_err
+                .to_string()
+                .contains("outside declared output dimensions"),
+            "unexpected outside-output error: {outside_err}"
         );
         Ok(())
+    }
+
+    #[cfg(feature = "img-avif-dec")]
+    #[test]
+    fn grid_rejects_mismatched_alpha_tile_dimensions() -> Result<(), PipelineError> {
+        let c0 = encode_solid_av1(64, 64, [200, 20, 20], false)?;
+        let c1 = encode_solid_av1(64, 64, [20, 200, 20], false)?;
+        let a0 = encode_solid_av1(80, 64, [128, 0, 0], true)?;
+        let a1 = encode_solid_av1(80, 64, [200, 0, 0], true)?;
+        let mismatched_alpha = build_grid_avif(1, 2, 100, 64, &[c0, c1], Some(&[a0, a1]), None);
+        let err = decode_avif_slice_into(
+            Path::new("alpha_mismatch.avif"),
+            &mismatched_alpha,
+            &mut Vec::new(),
+        )
+        .err()
+        .ok_or_else(|| {
+            avif_decode_error(
+                Path::new("alpha_mismatch.avif"),
+                "expected alpha tile mismatch error",
+            )
+        })?;
+        assert!(
+            err.to_string().contains(
+                "alpha grid tile dimensions 80x64 do not match color tile dimensions 64x64"
+            ),
+            "unexpected alpha mismatch error: {err}"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "img-avif-dec")]
+    #[test]
+    fn grid_decodes_cropped_tiles_larger_than_canvas() -> Result<(), PipelineError> {
+        let t0 = encode_solid_av1(512, 512, [240, 20, 20], false)?;
+        let t1 = encode_solid_av1(512, 512, [20, 240, 20], false)?;
+        let cropped = build_grid_avif(1, 2, 1000, 100, &[t0, t1], None, None);
+        let mut out = Vec::new();
+        let (w, h, fmt, len) =
+            decode_avif_slice_into(Path::new("cropped_tiles.avif"), &cropped, &mut out)?;
+        assert_eq!(
+            (w, h, fmt, len),
+            (1000, 100, DecodedPixelFormat::Rgb8, 1000 * 100 * 3)
+        );
+        assert!(out[0].abs_diff(240) <= 6);
+        assert!(out[600 * 3 + 1].abs_diff(240) <= 6);
+        Ok(())
+    }
+
+    #[cfg(feature = "img-avif-dec")]
+    #[test]
+    fn releases_oversized_retained_buffer_before_decoding_small_avif() -> Result<(), PipelineError>
+    {
+        let small = encode_test_avif(DecodedPixelFormat::Rgb8, 16, 16, false)?;
+        let mut huge_buf = Vec::new();
+        // Reserve a large retained buffer from a simulated prior decode without
+        // forcing a 1 GiB test allocation.
+        huge_buf
+            .try_reserve_exact(64 * 1024 * 1024)
+            .map_err(|_| avif_decode_error(Path::new("small.avif"), "test reserve failed"))?;
+        let (w, h, fmt, len) =
+            decode_avif_slice_into(Path::new("small.avif"), &small, &mut huge_buf)?;
+        assert_eq!(
+            (w, h, fmt, len),
+            (16, 16, DecodedPixelFormat::Rgb8, 16 * 16 * 3)
+        );
+        assert!(
+            huge_buf.capacity() < 64 * 1024 * 1024,
+            "oversized retained buffer must be released before admission"
+        );
+        Ok(())
+    }
+
+    #[cfg(feature = "img-avif-dec")]
+    #[test]
+    fn native_depth_unpremultiply_preserves_10bit_precision() {
+        // CodeRabbit R-CODEC-04 regression: 10-bit full-range sample 3 with
+        // alpha 5 yields (3 * 1023 + 2) / 5 = 614 -> 614 >> 2 = 153 (not 0).
+        let a_native = alpha_to_native(5, 10, false, 10);
+        assert_eq!(a_native, 5);
+        assert_eq!(unpremultiply_native_to_u8(3, a_native, 1023, 2), 153);
     }
 
     #[cfg(feature = "img-avif-dec")]

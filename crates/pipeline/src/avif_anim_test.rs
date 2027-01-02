@@ -207,6 +207,9 @@ fn avif_sequence_odd_dimensions_and_alpha() -> Result<(), PipelineError> {
         .map_err(|err| decode_error(&path, format!("primary item not decodable: {err}")))?
         .ok_or_else(|| decode_error(&path, "primary item produced no frame"))?;
     assert!(still.width() >= 15 && still.height() >= 17);
+    parser
+        .alpha_data()
+        .map_err(|err| decode_error(&path, format!("alpha item not readable: {err}")))?;
     let mut decoded = 0_usize;
     decode_avif_frames_streaming_pixels(&path, |info, pixels| {
         assert_eq!((info.width, info.height), (15, 17));

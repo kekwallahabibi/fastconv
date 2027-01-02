@@ -752,11 +752,14 @@ fn grid_rejects_nested_grid_tile() -> Result<()> {
     out.extend_from_slice(&full(*b"meta", 0, 0, &body));
     out.extend_from_slice(&bx(*b"mdat", &grid_payload));
     let parser = AvifParser::from_bytes(&out)?;
-    let err = parser
-        .grid_tiles()?
-        .next()
-        .ok_or_else(|| Error::invalid("expected tile item"))?;
-    assert!(err.is_err(), "nested grid tile must be rejected");
+    let Some(Err(err)) = parser.grid_tiles()?.next() else {
+        return Err(Error::invalid("nested grid tile must be rejected"));
+    };
+    assert!(
+        err.to_string()
+            .contains("nested grid tile is not supported"),
+        "unexpected nested grid error: {err}"
+    );
     Ok(())
 }
 
@@ -782,7 +785,68 @@ fn grid_tiles_rejects_missing_dimg() -> Result<()> {
     out.extend_from_slice(&full(*b"meta", 0, 0, &body));
     out.extend_from_slice(&bx(*b"mdat", &grid_payload));
     let parser = AvifParser::from_bytes(&out)?;
-    assert!(parser.grid_tiles().is_err(), "missing dimg must fail");
+    let Err(err) = parser.grid_tiles() else {
+        return Err(Error::invalid("missing dimg must fail"));
+    };
+    assert!(
+        err.to_string().contains("grid item has no dimg reference"),
+        "unexpected missing dimg error: {err}"
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_extent_accessors_charge_caller_live_bytes() -> Result<()> {
+    let header = ftyp(*b"avif");
+    let chunk = vec![0xab_u8; 64];
+    let mut body = Vec::new();
+    body.extend_from_slice(&full(*b"pitm", 0, 0, &1_u16.to_be_bytes()));
+    let mut iinf_body = Vec::new();
+    iinf_body.extend_from_slice(&1_u16.to_be_bytes());
+    iinf_body.extend_from_slice(&infe_u16(1, *b"av01", false));
+    body.extend_from_slice(&full(*b"iinf", 0, 0, &iinf_body));
+    let mut iloc_body = vec![0x44, 0x00];
+    iloc_body.extend_from_slice(&1_u16.to_be_bytes());
+    iloc_body.extend_from_slice(&1_u16.to_be_bytes());
+    iloc_body.extend_from_slice(&0_u16.to_be_bytes());
+    iloc_body.extend_from_slice(&3_u16.to_be_bytes());
+    let chunk_len_u32 =
+        u32::try_from(chunk.len()).map_err(|_| Error::invalid("chunk length overflow"))?;
+    for _ in 0..3 {
+        iloc_body.extend_from_slice(&0_u32.to_be_bytes());
+        iloc_body.extend_from_slice(&chunk_len_u32.to_be_bytes());
+    }
+    let probe_iloc = full(*b"iloc", 0, 0, &iloc_body);
+    let mut probe_body = body.clone();
+    probe_body.extend_from_slice(&probe_iloc);
+    let mdat_start = (header.len() + full(*b"meta", 0, 0, &probe_body).len() + 8) as u64;
+    let mdat_start_u32 =
+        u32::try_from(mdat_start).map_err(|_| Error::invalid("mdat offset overflow"))?;
+    let mut final_iloc = vec![0x44, 0x00];
+    final_iloc.extend_from_slice(&1_u16.to_be_bytes());
+    final_iloc.extend_from_slice(&1_u16.to_be_bytes());
+    final_iloc.extend_from_slice(&0_u16.to_be_bytes());
+    final_iloc.extend_from_slice(&3_u16.to_be_bytes());
+    for _ in 0..3 {
+        final_iloc.extend_from_slice(&mdat_start_u32.to_be_bytes());
+        final_iloc.extend_from_slice(&chunk_len_u32.to_be_bytes());
+    }
+    body.extend_from_slice(&full(*b"iloc", 0, 0, &final_iloc));
+    let mut out = header;
+    out.extend_from_slice(&full(*b"meta", 0, 0, &body));
+    out.extend_from_slice(&bx(*b"mdat", &chunk));
+    let cap = (out.len() as u64) + 256;
+    let cfg = DecodeConfig::default().with_peak_memory_limit(cap);
+    let parser = AvifParser::from_bytes_with_config(&out, &cfg)?;
+    let Err(err) = parser.primary_data_with_live(cap - 64) else {
+        return Err(Error::invalid(
+            "multi-extent primary payload must respect caller live bytes",
+        ));
+    };
+    assert!(
+        err.to_string().contains("peak memory limit"),
+        "unexpected live-budget error: {err}"
+    );
     Ok(())
 }
 
