@@ -183,27 +183,41 @@ impl Seconds {
     }
 }
 
+impl Seconds {
+    // Scales both operands by the reduced (lcm) denominator before
+    // combining, so equal large denominators cancel instead of squaring.
+    fn combine(self, rhs: Self, subtract: bool) -> Self {
+        let gcd = gcd_u128(self.den.unsigned_abs(), rhs.den.unsigned_abs());
+        let gcd = i128::try_from(gcd)
+            .ok()
+            .filter(|&value| value > 0)
+            .unwrap_or(1);
+        let self_scale = rhs.den / gcd;
+        let rhs_scale = self.den / gcd;
+        let left = self.num.saturating_mul(self_scale);
+        let right = rhs.num.saturating_mul(rhs_scale);
+        Self::new(
+            if subtract {
+                left.saturating_sub(right)
+            } else {
+                left.saturating_add(right)
+            },
+            self.den.saturating_mul(self_scale),
+        )
+    }
+}
+
 impl std::ops::Add for Seconds {
     type Output = Self;
     fn add(self, rhs: Self) -> Self {
-        Self::new(
-            self.num
-                .saturating_mul(rhs.den)
-                .saturating_add(rhs.num.saturating_mul(self.den)),
-            self.den.saturating_mul(rhs.den),
-        )
+        self.combine(rhs, false)
     }
 }
 
 impl std::ops::Sub for Seconds {
     type Output = Self;
     fn sub(self, rhs: Self) -> Self {
-        Self::new(
-            self.num
-                .saturating_mul(rhs.den)
-                .saturating_sub(rhs.num.saturating_mul(self.den)),
-            self.den.saturating_mul(rhs.den),
-        )
+        self.combine(rhs, true)
     }
 }
 

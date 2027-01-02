@@ -474,6 +474,7 @@ fn mp4_to_mkv<O: ExecutionObserver>(
 
     let mut track_ids: Vec<u32> = Vec::new();
     let mut plans: Vec<fc_containr::mkv::StreamCopy> = Vec::new();
+    let mut duration_ns: Option<u64> = None;
     for track in input.tracks().iter().filter(|t| !t.chapter_track) {
         let packets = read_packets(
             input
@@ -488,6 +489,9 @@ fn mp4_to_mkv<O: ExecutionObserver>(
                     .map_err(|err| container_err(source, &err))?
             }
         };
+        if let Some(end_ns) = plan.max_end_ns(&packets) {
+            duration_ns = Some(duration_ns.map_or(end_ns, |cur| cur.max(end_ns)));
+        }
         track_ids.push(track.id);
         plans.push(plan);
     }
@@ -503,6 +507,11 @@ fn mp4_to_mkv<O: ExecutionObserver>(
     let mut writer = BufWriter::with_capacity(1024 * 1024, target);
     let mut output = fc_containr::mkv::Muxer::new(&mut writer, options)
         .map_err(|err| container_err(target_path, &err))?;
+    if let Some(duration_ns) = duration_ns {
+        output
+            .set_duration_ns(duration_ns)
+            .map_err(|err| container_err(target_path, &err))?;
+    }
 
     let mut ids: Vec<(u32, fc_containr::mkv::TrackId)> = Vec::with_capacity(plans.len());
     for (source_id, plan) in track_ids.iter().zip(&plans) {
@@ -838,6 +847,7 @@ fn mkv_to_mkv<O: ExecutionObserver>(
     }
     let mut track_ids: Vec<u32> = Vec::new();
     let mut plans: Vec<fc_containr::mkv::StreamCopy> = Vec::new();
+    let mut duration_ns: Option<u64> = None;
     for track in input.tracks() {
         let packets = read_packets(
             input
@@ -847,6 +857,9 @@ fn mkv_to_mkv<O: ExecutionObserver>(
         )?;
         let plan = fc_containr::mkv::StreamCopy::plan(track, &packets)
             .map_err(|err| container_err(source, &err))?;
+        if let Some(end_ns) = plan.max_end_ns(&packets) {
+            duration_ns = Some(duration_ns.map_or(end_ns, |cur| cur.max(end_ns)));
+        }
         track_ids.push(track.id);
         plans.push(plan);
     }
@@ -858,6 +871,11 @@ fn mkv_to_mkv<O: ExecutionObserver>(
     let mut writer = BufWriter::with_capacity(1024 * 1024, target);
     let mut output = fc_containr::mkv::Muxer::new(&mut writer, options)
         .map_err(|err| container_err(target_path, &err))?;
+    if let Some(duration_ns) = duration_ns {
+        output
+            .set_duration_ns(duration_ns)
+            .map_err(|err| container_err(target_path, &err))?;
+    }
     let mut ids: Vec<(u32, fc_containr::mkv::TrackId)> = Vec::with_capacity(plans.len());
     for (source_id, plan) in track_ids.iter().zip(&plans) {
         ids.push((

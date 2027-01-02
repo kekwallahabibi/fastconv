@@ -47,6 +47,7 @@ pub struct Muxer<W: Write> {
     chapters: Vec<Chapter>,
     attachments: Vec<OwnedAttachment>,
     phase: Phase,
+    duration_ns: Option<u64>,
     metadata_emitted: bool,
     cluster_open: bool,
     cluster_timestamp: i128,
@@ -76,6 +77,7 @@ impl<W: Write> Muxer<W> {
             chapters: Vec::new(),
             attachments: Vec::new(),
             phase: Phase::New,
+            duration_ns: None,
             metadata_emitted: false,
             cluster_open: false,
             cluster_timestamp: 0,
@@ -94,6 +96,20 @@ impl<W: Write> Muxer<W> {
             u64::try_from(self.tracks.len() + 1).map_err(|_| Error::invalid("too many tracks"))?;
         self.tracks.push(TrackState { spec, number });
         Ok(TrackId::new(number))
+    }
+
+    /// Sets the segment `Info/Duration` (`0x4489`) in nanoseconds. Must be
+    /// called before the first packet or [`Muxer::finish`], since streaming
+    /// outputs cannot seek back to patch `Info`. A zero value clears it.
+    ///
+    /// # Errors
+    /// Returns an error once `Info` has already been written.
+    pub fn set_duration_ns(&mut self, duration_ns: u64) -> Result<(), Error> {
+        if self.phase != Phase::New {
+            return Err(Error::invalid("duration must be set before packets"));
+        }
+        self.duration_ns = (duration_ns > 0).then_some(duration_ns);
+        Ok(())
     }
 
     /// Sets segment tags (serialized before clusters when set early,
@@ -262,7 +278,7 @@ impl<W: Write> Muxer<W> {
         if self.phase != Phase::New {
             return Ok(());
         }
-        let info = build_info(self.options.timestamp_scale);
+        let info = build_info(self.options.timestamp_scale, self.duration_ns);
         self.writer.write_all(&info)?;
         let tracks_element = build_tracks(&self.tracks)?;
         self.writer.write_all(&tracks_element)?;
@@ -367,11 +383,20 @@ fn build_ebml_header(doc_type: DocType) -> Vec<u8> {
     element_bytes(0x1A45_DFA3, &body)
 }
 
-fn build_info(timestamp_scale: u64) -> Vec<u8> {
+fn build_info(timestamp_scale: u64, duration_ns: Option<u64>) -> Vec<u8> {
     let mut body = Vec::new();
     push_uint(&mut body, 0x002A_D7B1, timestamp_scale);
     push_string(&mut body, 0x4D80, "fastconv");
     push_string(&mut body, 0x5741, "fastconv");
+    if let Some(duration_ns) = duration_ns {
+        // Matroska Info/Duration (0x4489) is an IEEE-754 float in TimestampScale ticks.
+        #[allow(
+            clippy::cast_precision_loss,
+            reason = "Matroska Info/Duration (0x4489) is encoded as IEEE-754 float in TimestampScale ticks"
+        )]
+        let ticks = duration_ns as f64 / timestamp_scale as f64;
+        push_float64(&mut body, 0x4489, ticks);
+    }
     element_bytes(0x1549_A966, &body)
 }
 

@@ -6,7 +6,28 @@ use crate::mp4::boxes::{box_bytes, push_box};
 use crate::mp4::mux::build_sample_entry;
 use crate::mp4::{AudioCodec, PacketIn, SampleEntrySpec, TrackSpec, VisualCodec};
 use crate::util::Seconds;
-use crate::{Chapter, EditEntry, EditList, Error, Packet, Timebase, Track};
+use crate::{Chapter, EditEntry, EditList, Error, Packet, Timebase, Track, TrackKind};
+
+/// Hard cap on synthesized Matroska DTS-map entries. The demuxer bounds
+/// `packets` by its frame cap, but the map is retained for the whole mux
+/// loop, so its peak (`sorted_pts` + entries) is charged explicitly here:
+/// 8 B + 32 B per entry, well under a second of typical video frames.
+const MAX_DTS_MAP_ENTRIES: usize = 8_388_608;
+
+/// Synthesized decode-order timestamp entry for a reordered Matroska track.
+#[derive(Debug, Clone, Copy)]
+struct DtsEntry {
+    offset: u64,
+    len: u64,
+    pts: i64,
+    dts: i64,
+}
+
+impl DtsEntry {
+    const fn key(self) -> (u64, u64, i64) {
+        (self.offset, self.len, self.pts)
+    }
+}
 
 /// Planned stream copy into ISO-BMFF.
 #[derive(Debug, Clone)]
@@ -23,6 +44,10 @@ pub struct StreamCopy {
     /// durations, so only that packet may be clamped - not a reordered
     /// packet that merely shares a large PTS.
     end_limit: Option<(i64, i128)>,
+    /// Synthesized decode-order timestamps for reordered Matroska tracks,
+    /// sorted by `(offset, len, pts)`, because Matroska blocks carry
+    /// presentation timestamps only.
+    reordered_dts: Option<Vec<DtsEntry>>,
 }
 
 impl StreamCopy {
@@ -51,7 +76,17 @@ impl StreamCopy {
         };
         let (timescale, exact) =
             choose_timescale(track, packets, source_timebase, preferred_timescale);
-        let shift_seconds = first_dts_seconds(packets, source_timebase);
+        let (reordered_dts, first_dts) = build_matroska_dts_map(track, packets)?;
+        let shift_seconds = first_dts.map_or_else(
+            || first_dts_seconds(packets, source_timebase),
+            |pts| {
+                Seconds::from_ticks(
+                    pts,
+                    i128::from(source_timebase.num.max(1)),
+                    i128::from(source_timebase.den.max(1)),
+                )
+            },
+        );
         let shift_ticks = convert_seconds(shift_seconds, i128::from(timescale), exact);
         let edit_list = build_target_edit_list(
             track,
@@ -105,6 +140,7 @@ impl StreamCopy {
             exact,
             shift_ticks,
             end_limit,
+            reordered_dts,
         })
     }
 
@@ -122,7 +158,17 @@ impl StreamCopy {
             target,
             self.exact,
         ) - self.shift_ticks;
-        let dts_source = packet.dts.unwrap_or(packet.pts);
+        let dts_source = if let Some(map) = &self.reordered_dts {
+            let key = (packet.data_offset, packet.data_len, packet.pts);
+            let idx = map
+                .binary_search_by_key(&key, |entry| entry.key())
+                .map_err(|_| {
+                    Error::invalid("packet missing from Matroska decode-order timestamp map")
+                })?;
+            map[idx].dts
+        } else {
+            packet.dts.unwrap_or(packet.pts)
+        };
         let dts = convert_seconds(
             Seconds::from_ticks(dts_source, num, den),
             target,
@@ -207,6 +253,63 @@ fn convert_seconds(value: Seconds, target_ticks_per_second: i128, exact: bool) -
     } else {
         value.to_ticks_rounded(target_ticks_per_second)
     }
+}
+
+fn build_matroska_dts_map(
+    track: &Track,
+    packets: &[Packet],
+) -> Result<(Option<Vec<DtsEntry>>, Option<i64>), Error> {
+    let Some(mkv) = &track.matroska else {
+        return Ok((None, None));
+    };
+    // Only video tracks reorder decode vs presentation; audio/subtitle
+    // non-monotonic PTS is corrupt input the MP4 muxer must reject loudly.
+    if track.kind != TrackKind::Video
+        || mkv.codec_id == "S_TEXT/UTF8"
+        || !packets.windows(2).any(|w| w[1].pts < w[0].pts)
+    {
+        return Ok((None, None));
+    }
+    if packets.len() > MAX_DTS_MAP_ENTRIES {
+        return Err(Error::invalid("Matroska DTS map exceeds the entry cap"));
+    }
+    let mut sorted_pts = Vec::new();
+    sorted_pts
+        .try_reserve_exact(packets.len())
+        .map_err(|_| Error::invalid("Matroska DTS sort buffer allocation failed"))?;
+    for packet in packets {
+        sorted_pts.push(packet.pts);
+    }
+    sorted_pts.sort_unstable();
+    let origin = sorted_pts.first().copied();
+    // Sorted-PTS ranks as DTS keep the presentation timestamp set exact and
+    // bound decode-spacing error per frame; accumulating packet durations
+    // instead would drift without bound on rounded CFR timestamps. On VFR
+    // B-frame tracks the derived sample durations therefore follow the
+    // sorted PTS gaps (presentation timing is preserved via ctts).
+    let mut map = Vec::new();
+    map.try_reserve_exact(packets.len())
+        .map_err(|_| Error::invalid("Matroska DTS map allocation failed"))?;
+    for (packet, &dts) in packets.iter().zip(&sorted_pts) {
+        map.push(DtsEntry {
+            offset: packet.data_offset,
+            len: packet.data_len,
+            pts: packet.pts,
+            dts,
+        });
+    }
+    drop(sorted_pts);
+    map.sort_unstable_by_key(|entry| entry.key());
+    // `binary_search_by_key` returns an arbitrary match, so two packets
+    // sharing a key but assigned different DTS cannot be served correctly;
+    // fail at plan time instead of corrupting timestamps mid-mux.
+    if map
+        .windows(2)
+        .any(|pair| pair[0].key() == pair[1].key() && pair[0].dts != pair[1].dts)
+    {
+        return Err(Error::invalid("duplicate packet key in Matroska DTS map"));
+    }
+    Ok((Some(map), origin))
 }
 
 fn first_dts_seconds(packets: &[Packet], timebase: Timebase) -> Seconds {

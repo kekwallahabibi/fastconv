@@ -594,3 +594,330 @@ fn truncated_segment_is_flagged_not_fatal() -> TestResult {
     assert!(demuxer.truncated());
     Ok(())
 }
+
+/// Minimal standalone EBML header/element reader for asserting wire bytes
+/// independently of `mkv::Demuxer`.
+fn read_ebml_header_and_body(bytes: &[u8], start: usize) -> Option<(u32, &[u8], usize)> {
+    let first = *bytes.get(start)?;
+    let id_len = usize::try_from(first.leading_zeros()).ok()? + 1;
+    let id_bytes = bytes.get(start..start + id_len)?;
+    let id = id_bytes
+        .iter()
+        .fold(0_u32, |acc, &b| (acc << 8) | u32::from(b));
+    let sz_first = *bytes.get(start + id_len)?;
+    let sz_len = usize::try_from(sz_first.leading_zeros()).ok()? + 1;
+    let sz_bytes = bytes.get(start + id_len..start + id_len + sz_len)?;
+    let raw = sz_bytes
+        .iter()
+        .fold(0_u64, |acc, &b| (acc << 8) | u64::from(b));
+    let mask = if 7 * sz_len >= 64 {
+        u64::MAX
+    } else {
+        (1_u64 << (7 * sz_len)) - 1
+    };
+    let val = raw & mask;
+    let body_start = start + id_len + sz_len;
+    if val == mask {
+        Some((id, bytes.get(body_start..)?, bytes.len()))
+    } else {
+        let len = usize::try_from(val).ok()?;
+        let body_end = body_start.checked_add(len)?;
+        Some((id, bytes.get(body_start..body_end)?, body_end))
+    }
+}
+
+fn read_ebml_uint(body: &[u8]) -> u64 {
+    body.iter().fold(0_u64, |acc, &b| (acc << 8) | u64::from(b))
+}
+
+#[test]
+#[allow(clippy::too_many_lines, reason = "one end-to-end scenario per test")]
+fn stream_copy_bframe_mp4_with_elst_roundtrips_mkv_and_back() -> TestResult {
+    let avcc = vec![
+        0x01, 0x64, 0x00, 0x1F, 0xFF, 0xE1, 0x00, 0x04, 0x67, 0x64, 0x00, 0x1F, 0x01, 0x00, 0x02,
+        0x68, 0xCE,
+    ];
+    let movie_timescale = 48_000_u32;
+    let mut muxer = mp4::Muxer::new(
+        Cursor::new(Vec::new()),
+        MuxOptions {
+            brand: Brand::Isom,
+            faststart: true,
+            movie_timescale,
+        },
+    )?;
+    // Video elst media_time (512) > frame duration (256), matching libx264 MP4s.
+    let mut video_spec = mp4::TrackSpec::new(
+        TrackKind::Video,
+        15_360,
+        SampleEntrySpec::Visual {
+            codec: VisualCodec::Avc,
+            config: avcc,
+            width: 64,
+            height: 48,
+        },
+    );
+    video_spec.edit_list = EditList {
+        movie_timescale,
+        entries: vec![EditEntry {
+            segment_duration: 3_200, // 1024 ticks at 15360 Hz
+            media_time: 512,
+            media_rate: EditEntry::NORMAL_RATE,
+        }],
+    };
+    let video_id = muxer.add_track(video_spec)?;
+    // Audio elst primes 1024 samples and trims 512 samples off the final packet.
+    let mut audio_spec = mp4::TrackSpec::new(
+        TrackKind::Audio,
+        48_000,
+        SampleEntrySpec::Audio {
+            codec: AudioCodec::Aac,
+            config: aac_esds(&[0x11, 0x90])?,
+            channels: 2,
+            sample_rate: 48_000,
+        },
+    );
+    audio_spec.edit_list = EditList {
+        movie_timescale,
+        entries: vec![EditEntry {
+            segment_duration: 1_536, // visible end = 1024 + 1536 = 2560 < 3072
+            media_time: 1_024,
+            media_rate: EditEntry::NORMAL_RATE,
+        }],
+    };
+    let audio_id = muxer.add_track(audio_spec)?;
+    let video_frames: [(i64, i64, bool, &[u8]); 4] = [
+        (0, 512, true, &[0, 0, 0, 2, 0x65, 0x10]),
+        (256, 1_280, false, &[0, 0, 0, 2, 0x41, 0x11]),
+        (512, 768, false, &[0, 0, 0, 2, 0x41, 0x12]),
+        (768, 1_024, false, &[0, 0, 0, 2, 0x41, 0x13]),
+    ];
+    for &(dts, pts, sync, data) in &video_frames {
+        muxer.write_packet(
+            video_id,
+            &PacketIn {
+                data,
+                pts,
+                dts,
+                duration: Some(256),
+                sync,
+            },
+        )?;
+    }
+    for index in 0..3_i64 {
+        muxer.write_packet(
+            audio_id,
+            &PacketIn {
+                data: &[0xB0, u8::try_from(index).unwrap_or(0)],
+                pts: index * 1_024,
+                dts: index * 1_024,
+                duration: Some(1_024),
+                sync: true,
+            },
+        )?;
+    }
+    let mp4_bytes = muxer.finish()?.into_inner();
+
+    // MP4 -> MKV stream copy with Info/Duration.
+    let mut input = mp4::Demuxer::open(Cursor::new(mp4_bytes))?;
+    let tracks: Vec<fc_containr::Track> = input.tracks().to_vec();
+    let mut plans = Vec::new();
+    let mut track_ids = Vec::new();
+    let mut duration_ns: Option<u64> = None;
+    for track in &tracks {
+        let packets: Vec<_> = input.track_packets(track.id)?.collect::<Result<_, _>>()?;
+        let plan = match mkv::StreamCopy::plan(track, &packets) {
+            Ok(plan) => plan,
+            Err(_) => mkv::StreamCopy::plan_rounded(track, &packets, 1)?,
+        };
+        if let Some(end_ns) = plan.max_end_ns(&packets) {
+            duration_ns = Some(duration_ns.map_or(end_ns, |cur| cur.max(end_ns)));
+        }
+        track_ids.push(track.id);
+        plans.push(plan);
+    }
+    assert_eq!(duration_ns, Some(66_666_667));
+    let scale = mkv::StreamCopy::timestamp_scale(&plans);
+    let mut output = mkv::Muxer::new(
+        Vec::new(),
+        MkvOptions {
+            doc_type: DocType::Matroska,
+            timestamp_scale: scale,
+        },
+    )?;
+    output.set_duration_ns(required(duration_ns, "duration missing")?)?;
+    let mut ids = Vec::new();
+    for plan in &plans {
+        ids.push(output.add_track(plan.spec.clone())?);
+    }
+    let mut buf = Vec::new();
+    let mut wrote_any = false;
+    for packet in input.packets() {
+        let packet = packet?;
+        let Some(slot) = track_ids.iter().position(|id| *id == packet.track_id) else {
+            continue;
+        };
+        input.read_packet_into(&packet, &mut buf)?;
+        if let Some(block) = plans[slot].packet(&packet, &buf)? {
+            output.write_packet(ids[slot], &block)?;
+            if !wrote_any {
+                assert!(output.set_duration_ns(1).is_err());
+                wrote_any = true;
+            }
+        }
+    }
+    let mkv_bytes = output.finish()?;
+
+    // Verify EBML header and Info/Duration wire fields independently.
+    let (ebml_tag, ebml_body, seg_pos) =
+        required(read_ebml_header_and_body(&mkv_bytes, 0), "EBML header")?;
+    assert_eq!(ebml_tag, 0x1A45_DFA3);
+    let mut pos = 0;
+    let mut doc_type = None;
+    let mut max_id_len = None;
+    let mut max_size_len = None;
+    while pos < ebml_body.len() {
+        let (id, body, next) = required(read_ebml_header_and_body(ebml_body, pos), "EBML child")?;
+        match id {
+            0x4282 => doc_type = Some(body),
+            0x42F2 => max_id_len = Some(read_ebml_uint(body)),
+            0x42F3 => max_size_len = Some(read_ebml_uint(body)),
+            _ => {}
+        }
+        pos = next;
+    }
+    assert_eq!(doc_type, Some(&b"matroska"[..]));
+    assert_eq!(max_id_len, Some(4));
+    assert_eq!(max_size_len, Some(8));
+
+    let (seg_tag, seg_body, _) =
+        required(read_ebml_header_and_body(&mkv_bytes, seg_pos), "Segment")?;
+    assert_eq!(seg_tag, 0x1853_8067);
+    let (info_tag, info_body, _) = required(read_ebml_header_and_body(seg_body, 0), "Info")?;
+    assert_eq!(info_tag, 0x1549_A966);
+    let mut info_pos = 0;
+    let mut wire_scale = None;
+    let mut wire_duration = None;
+    while info_pos < info_body.len() {
+        let (id, body, next) =
+            required(read_ebml_header_and_body(info_body, info_pos), "Info child")?;
+        match id {
+            0x002A_D7B1 => wire_scale = Some(read_ebml_uint(body)),
+            0x4489 => {
+                let raw: [u8; 8] = body.try_into()?;
+                wire_duration = Some(f64::from_be_bytes(raw));
+            }
+            _ => {}
+        }
+        info_pos = next;
+    }
+    assert_eq!(wire_scale, Some(scale));
+    let dur_ticks = required(wire_duration, "Info/Duration (0x4489) missing")?;
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "test verifies IEEE-754 Matroska duration matches expected ns"
+    )]
+    let dur_ns = dur_ticks * scale as f64;
+    assert!((dur_ns - 66_666_667.0).abs() < 1.0, "got {dur_ns} ns");
+
+    // Demux MKV back and verify every video frame and audio DiscardPadding.
+    let mut mkv_input = mkv::Demuxer::open(Cursor::new(mkv_bytes))?;
+    assert!(!mkv_input.truncated());
+    assert_eq!(mkv_input.tracks().len(), 2);
+    let mkv_video = required(
+        mkv_input
+            .tracks()
+            .iter()
+            .find(|t| t.kind == TrackKind::Video),
+        "video track missing",
+    )?;
+    let mkv_audio = required(
+        mkv_input
+            .tracks()
+            .iter()
+            .find(|t| t.kind == TrackKind::Audio),
+        "audio track missing",
+    )?;
+    assert_eq!(mkv_video.codec_id(), Some("V_MPEG4/ISO/AVC"));
+    assert_eq!(mkv_audio.codec_id(), Some("A_AAC"));
+    assert_eq!(
+        mkv_audio.matroska.as_ref().map(|m| m.codec_delay),
+        Some(21_333_333)
+    );
+    let video_packets: Vec<_> = mkv_input
+        .track_packets(mkv_video.id)?
+        .collect::<Result<_, _>>()?;
+    let audio_packets: Vec<_> = mkv_input
+        .track_packets(mkv_audio.id)?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(video_packets.len(), 4);
+    assert_eq!(
+        video_packets.iter().map(|p| p.pts).collect::<Vec<_>>(),
+        vec![0, 50_000, 16_667, 33_333]
+    );
+    assert_eq!(audio_packets.len(), 3);
+    assert_eq!(audio_packets[2].discard_padding, Some(10_667));
+
+    // Round-trip MKV -> MP4 (verifies synthesized decode-order DTS on B-frames).
+    let mkv_tracks: Vec<fc_containr::Track> = mkv_input.tracks().to_vec();
+    let mut mp4_out = mp4::Muxer::new(
+        Cursor::new(Vec::new()),
+        MuxOptions {
+            brand: Brand::Isom,
+            faststart: true,
+            movie_timescale: 1_000,
+        },
+    )?;
+    let mut mp4_plans = Vec::new();
+    let mut mp4_ids = Vec::new();
+    for track in &mkv_tracks {
+        let packets: Vec<_> = mkv_input
+            .track_packets(track.id)?
+            .collect::<Result<_, _>>()?;
+        let plan = mp4::StreamCopy::plan(track, &packets, 1_000)?;
+        mp4_ids.push((track.id, mp4_out.add_track(plan.spec.clone())?));
+        mp4_plans.push(plan);
+    }
+    for packet in mkv_input.packets() {
+        let packet = packet?;
+        let Some(slot) = mkv_tracks.iter().position(|t| t.id == packet.track_id) else {
+            continue;
+        };
+        mkv_input.read_packet_into(&packet, &mut buf)?;
+        let block = mp4_plans[slot].packet(&packet, &buf)?;
+        mp4_out.write_packet(mp4_ids[slot].1, &block)?;
+    }
+    let rt_bytes = mp4_out.finish()?.into_inner();
+    let mut rt_demux = mp4::Demuxer::open(Cursor::new(rt_bytes))?;
+    let rt_video = required(
+        rt_demux
+            .tracks()
+            .iter()
+            .find(|t| t.kind == TrackKind::Video),
+        "round-tripped video missing",
+    )?;
+    let rt_video_packets: Vec<_> = rt_demux
+        .track_packets(rt_video.id)?
+        .collect::<Result<_, _>>()?;
+    assert_eq!(rt_video_packets.len(), 4);
+    assert_eq!(
+        rt_video_packets.iter().map(|p| p.pts).collect::<Vec<_>>(),
+        vec![0, 50_000, 16_667, 33_333]
+    );
+    assert_eq!(
+        rt_video_packets
+            .iter()
+            .filter_map(|p| p.dts)
+            .collect::<Vec<_>>(),
+        vec![0, 16_667, 33_333, 50_000]
+    );
+    let mut rt_payloads = Vec::new();
+    for pkt in &rt_video_packets {
+        rt_demux.read_packet_into(pkt, &mut buf)?;
+        rt_payloads.push(buf.clone());
+    }
+    for (idx, (_, _, _, expected)) in video_frames.iter().enumerate() {
+        assert_eq!(rt_payloads[idx].as_slice(), *expected);
+    }
+    Ok(())
+}
