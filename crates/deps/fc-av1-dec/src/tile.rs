@@ -800,7 +800,13 @@ impl<'a> TileCtx<'a> {
                         tx_size
                     } else {
                         let mut t = max_tx_sz;
-                        while TX_WIDTH[t as usize] > pw4 * 4 || TX_HEIGHT[t as usize] > ph4 * 4 {
+                        // AV1 §5.11.34 get_tx_size(): chroma transforms cap at 32 in both axes
+                        // (64x64/32x64/64x32 -> 32x32, 16x64 -> 16x32, 64x16 -> 32x16).
+                        while TX_WIDTH[t as usize] > pw4 * 4
+                            || TX_HEIGHT[t as usize] > ph4 * 4
+                            || TX_WIDTH[t as usize] > 32
+                            || TX_HEIGHT[t as usize] > 32
+                        {
                             t = SPLIT_TX_SIZE[t as usize];
                         }
                         if plane == 1 {

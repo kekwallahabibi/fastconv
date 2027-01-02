@@ -280,6 +280,12 @@ impl Frame {
         self.inner.color_info
     }
 
+    /// Total heap bytes allocated for this frame's planar buffers.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> u64 {
+        self.inner.allocated_bytes()
+    }
+
     /// View of the decoded pixel planes.
     #[must_use]
     pub fn planes(&self) -> Planes<'_> {
