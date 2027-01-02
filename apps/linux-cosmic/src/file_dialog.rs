@@ -18,7 +18,7 @@ use std::fmt;
 use std::io::{self, BufReader, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -152,8 +152,9 @@ impl FileDialog {
         self
     }
 
-    /// Folder the dialog opens in (sent as a `file://` URI; relative paths
-    /// are resolved against the process working directory).
+    /// Folder the dialog opens in (sent as raw `ay` path bytes per the
+    /// `FileChooser` spec; relative paths are resolved against the
+    /// process working directory).
     #[must_use]
     pub fn set_current_folder(mut self, folder: impl Into<PathBuf>) -> Self {
         self.current_folder = Some(folder.into());
@@ -347,7 +348,7 @@ pub(crate) fn file_uri_to_path(uri: &str) -> Result<PathBuf> {
             .find('/')
             .ok_or_else(|| FileDialogError::InvalidUri(format!("file URI has no path: {uri}")))?;
         let host = &rest[..slash];
-        if !host.is_empty() && host != "localhost" {
+        if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
             return Err(FileDialogError::InvalidUri(format!(
                 "file URI host is not local: {uri}"
             )));
@@ -371,6 +372,11 @@ pub(crate) fn file_uri_to_path(uri: &str) -> Result<PathBuf> {
             decoded.push(raw[index]);
             index += 1;
         }
+    }
+    if decoded.contains(&0u8) {
+        return Err(FileDialogError::InvalidUri(
+            "file URI contains NUL byte".to_string(),
+        ));
     }
     if decoded.is_empty() {
         return Err(FileDialogError::InvalidUri(format!(
@@ -475,7 +481,7 @@ impl Writer {
     }
 
     /// `a(sa(us))` filters value (without the surrounding variant); the
-    /// kind is a `u32` (0 = glob, 1 = MIME type) per the FileChooser spec.
+    /// kind is a `u32` (0 = glob, 1 = MIME type) per the `FileChooser` spec.
     fn filters_value(&mut self, filters: &[Filter]) {
         let (outer, outer_start) = self.array_begin(8);
         for filter in filters {
@@ -695,7 +701,7 @@ impl<'a> Reader<'a> {
             b'y' | b'g' | b'v' => 1,
             b'n' | b'q' => 2,
             b'b' | b'i' | b'u' | b'h' | b's' | b'o' | b'a' => 4,
-            b'x' | b't' | b'd' | b'(' => 8,
+            b'x' | b't' | b'd' | b'(' | b'{' => 8,
             _ => return Err(protocol("unknown type in signature")),
         })
     }
@@ -708,6 +714,24 @@ impl<'a> Reader<'a> {
             .copied()
             .ok_or_else(|| protocol("empty signature"))?;
         match byte {
+            b'{' => {
+                let mut depth = 0usize;
+                let mut index = start;
+                while let Some(&current) = sig.as_bytes().get(index) {
+                    match current {
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                return Ok(index + 1);
+                            }
+                        }
+                        _ => {}
+                    }
+                    index += 1;
+                }
+                Err(protocol("unterminated dict-entry signature"))
+            }
             b'(' => {
                 let mut depth = 0usize;
                 let mut index = start;
@@ -747,8 +771,11 @@ impl<'a> Reader<'a> {
             .copied()
             .ok_or_else(|| protocol("empty signature"))?;
         match byte {
-            b'y' | b'g' => {
+            b'y' => {
                 let _ = self.byte()?;
+            }
+            b'g' => {
+                let _ = self.signature()?;
             }
             b'n' | b'q' => {
                 let _ = self.u16_value()?;
@@ -784,7 +811,7 @@ impl<'a> Reader<'a> {
                     .ok_or_else(|| protocol("array length overflow"))?;
                 while self.pos < end {
                     let before = self.pos;
-                    self.skip_value(sig, elem_start, depth)?;
+                    self.skip_value(sig, elem_start, depth + 1)?;
                     if self.pos == before {
                         return Err(protocol("array element made no progress"));
                     }
@@ -793,6 +820,17 @@ impl<'a> Reader<'a> {
                     }
                 }
                 let _ = elem_end;
+            }
+            b'{' => {
+                self.align(8)?;
+                let end = Self::complete_type_end(sig, start)?;
+                if end <= start + 3 {
+                    return Err(protocol("empty dict-entry type"));
+                }
+                // Key is one basic type; value is one complete type.
+                let value_start = Self::complete_type_end(sig, start + 1)?;
+                self.skip_value(sig, start + 1, depth + 1)?;
+                self.skip_value(sig, value_start, depth + 1)?;
             }
             b'(' => {
                 self.align(8)?;
@@ -841,12 +879,13 @@ struct Message {
     interface: Option<String>,
     member: Option<String>,
     error_name: Option<String>,
+    sender: Option<String>,
     signature: String,
     little: bool,
     body: Vec<u8>,
 }
 
-fn parse_message(raw: &[u8]) -> Result<Message> {
+fn parse_message(raw: Vec<u8>) -> Result<Message> {
     if raw.len() < 16 {
         return Err(protocol("short fixed header"));
     }
@@ -868,7 +907,7 @@ fn parse_message(raw: &[u8]) -> Result<Message> {
     let fields_len =
         usize::try_from(read_u32(12)).map_err(|_| protocol("header fields too long"))?;
 
-    let mut reader = Reader::new(raw, little);
+    let mut reader = Reader::new(&raw, little);
     reader.pos = 16;
     let fields_end = 16usize
         .checked_add(fields_len)
@@ -880,6 +919,7 @@ fn parse_message(raw: &[u8]) -> Result<Message> {
         interface: None,
         member: None,
         error_name: None,
+        sender: None,
         signature: String::new(),
         little,
         body: Vec::new(),
@@ -893,20 +933,34 @@ fn parse_message(raw: &[u8]) -> Result<Message> {
         }
         let code = reader.byte()?;
         let sig = reader.signature()?;
+        let expected_sig = match code {
+            1 => "o",
+            2..=4 | 6 | 7 => "s",
+            5 | 9 => "u",
+            8 => "g",
+            _ => "",
+        };
+        if !expected_sig.is_empty() && sig != expected_sig {
+            return Err(protocol("header field signature mismatch"));
+        }
         match code {
             1 => message.path = Some(reader.string()?),
             2 => message.interface = Some(reader.string()?),
             3 => message.member = Some(reader.string()?),
             4 => message.error_name = Some(reader.string()?),
             5 => message.reply_serial = Some(reader.u32_value()?),
-            6 | 7 => {
+            6 => {
                 let _ = reader.string()?;
             }
+            7 => message.sender = Some(reader.string()?),
             8 => message.signature = reader.signature()?,
             9 => {
                 let _ = reader.u32_value()?;
             }
             _ => reader.skip_value(&sig, 0, 0)?,
+        }
+        if reader.pos > fields_end {
+            return Err(protocol("header field overruns header"));
         }
     }
     let mut body_start = fields_end;
@@ -916,10 +970,13 @@ fn parse_message(raw: &[u8]) -> Result<Message> {
     let body_end = body_start
         .checked_add(body_len)
         .ok_or_else(|| protocol("body length overflow"))?;
-    message.body = raw
-        .get(body_start..body_end)
-        .ok_or_else(|| protocol("body overruns message"))?
-        .to_vec();
+    if body_end > raw.len() {
+        return Err(protocol("body overruns message"));
+    }
+    let mut raw = raw;
+    let mut body = raw.split_off(body_start);
+    body.truncate(body_len);
+    message.body = body;
     Ok(message)
 }
 
@@ -1031,7 +1088,9 @@ fn parse_bus_addresses(value: &str) -> Vec<BusAddress> {
         }
         match (path, abstract_name) {
             (Some(path), _) => {
-                addresses.push(BusAddress::Path(PathBuf::from(percent_decode_lossy(&path))));
+                addresses.push(BusAddress::Path(PathBuf::from(
+                    std::ffi::OsString::from_vec(percent_decode_bytes(&path)),
+                )));
             }
             #[cfg(target_os = "linux")]
             (None, Some(name)) => {
@@ -1045,10 +1104,6 @@ fn parse_bus_addresses(value: &str) -> Vec<BusAddress> {
         }
     }
     addresses
-}
-
-fn percent_decode_lossy(text: &str) -> String {
-    String::from_utf8_lossy(&percent_decode_bytes(text)).into_owned()
 }
 
 fn current_uid() -> u32 {
@@ -1130,6 +1185,26 @@ struct Connection {
     serial: u32,
     pending_signals: VecDeque<Message>,
     pending_signal_bytes: usize,
+    portal_owner: Option<String>,
+}
+
+/// Bytes retained by one queued signal, for the aggregate pending cap:
+/// body capacity plus every parsed header string's capacity.
+fn retained_bytes(message: &Message) -> usize {
+    let mut total = message.body.capacity() + message.signature.capacity();
+    for value in [
+        &message.path,
+        &message.interface,
+        &message.member,
+        &message.error_name,
+        &message.sender,
+    ]
+    .into_iter()
+    .flatten()
+    {
+        total += value.capacity();
+    }
+    total
 }
 
 impl Connection {
@@ -1209,6 +1284,7 @@ impl Connection {
             serial: 1,
             pending_signals: VecDeque::new(),
             pending_signal_bytes: 0,
+            portal_owner: None,
         })
     }
 
@@ -1226,19 +1302,43 @@ impl Connection {
     }
 
     fn add_match_response(&mut self) -> Result<()> {
-        let rule = "type='signal',sender='org.freedesktop.portal.Desktop',\
-                    interface='org.freedesktop.portal.Request',member='Response'";
+        // Watch both the portal's Response signals and ownership loss
+        // of the portal's well-known name (portal crash/restart while
+        // a dialog is open must end the wait, not hang it).
+        for rule in [
+            "type='signal',sender='org.freedesktop.portal.Desktop',\
+                    interface='org.freedesktop.portal.Request',member='Response'",
+            "type='signal',interface='org.freedesktop.DBus',\
+                    member='NameOwnerChanged',arg0='org.freedesktop.portal.Desktop'",
+        ] {
+            let mut body = Writer::new();
+            body.string(rule);
+            let _ = self.call(
+                Some(BUS_INTERFACE),
+                BUS_OBJECT_PATH,
+                BUS_INTERFACE,
+                "AddMatch",
+                &fields_for_body("s"),
+                &body.buf,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Unique name currently owning `name` on the bus (`GetNameOwner`).
+    fn get_name_owner(&mut self, name: &str) -> Result<String> {
         let mut body = Writer::new();
-        body.string(rule);
-        let _ = self.call(
+        body.string(name);
+        let message = self.call(
             Some(BUS_INTERFACE),
             BUS_OBJECT_PATH,
             BUS_INTERFACE,
-            "AddMatch",
+            "GetNameOwner",
             &fields_for_body("s"),
             &body.buf,
         )?;
-        Ok(())
+        let mut reader = Reader::new(&message.body, message.little);
+        reader.string()
     }
 
     fn call_open_file(&mut self, title: &str, options: &[OptionEntry]) -> Result<String> {
@@ -1255,6 +1355,11 @@ impl Connection {
         title: &str,
         options: &[OptionEntry],
     ) -> Result<String> {
+        // Authenticate the eventual Response by sender: record the
+        // portal's current unique name before opening the dialog.
+        // Signals can be unicast past match rules by any session peer
+        // that knows our name and the (guessable) request path.
+        self.portal_owner = Some(self.get_name_owner(PORTAL_DESTINATION)?);
         let mut body = Writer::new();
         body.string(""); // parent_window: no transient parent
         body.string(title);
@@ -1336,13 +1441,13 @@ impl Connection {
                     }));
                 }
                 4 => {
-                    let body_len = message.body.len();
+                    let retained = retained_bytes(&message);
                     if self.pending_signals.len() >= MAX_PENDING_SIGNALS
-                        || self.pending_signal_bytes + body_len > MAX_PENDING_SIGNAL_BYTES
+                        || self.pending_signal_bytes + retained > MAX_PENDING_SIGNAL_BYTES
                     {
                         return Err(protocol("too many queued signals"));
                     }
-                    self.pending_signal_bytes += body_len;
+                    self.pending_signal_bytes += retained;
                     self.pending_signals.push_back(message);
                 }
                 _ => {}
@@ -1357,12 +1462,33 @@ impl Connection {
         self.reader.get_mut().set_read_timeout(None)?;
         loop {
             let message = if let Some(pending) = self.pending_signals.pop_front() {
-                self.pending_signal_bytes =
-                    self.pending_signal_bytes.saturating_sub(pending.body.len());
+                self.pending_signal_bytes = self
+                    .pending_signal_bytes
+                    .saturating_sub(retained_bytes(&pending));
                 pending
             } else {
                 self.next_message()?
             };
+            if message.kind == 4
+                && message.interface.as_deref() == Some("org.freedesktop.DBus")
+                && message.member.as_deref() == Some("NameOwnerChanged")
+            {
+                let mut reader = Reader::new(&message.body, message.little);
+                let name = reader.string()?;
+                let old_owner = reader.string()?;
+                let new_owner = reader.string()?;
+                if name == PORTAL_DESTINATION && new_owner != old_owner {
+                    return Err(FileDialogError::PortalError(
+                        "portal owner lost or changed".to_string(),
+                    ));
+                }
+                continue;
+            }
+            if let Some(owner) = &self.portal_owner
+                && message.sender.as_deref() != Some(owner.as_str())
+            {
+                continue;
+            }
             if message.kind == 4
                 && message.interface.as_deref() == Some(REQUEST_INTERFACE)
                 && message.member.as_deref() == Some("Response")
@@ -1395,17 +1521,15 @@ impl Connection {
             .checked_add(padding)
             .and_then(|n| n.checked_add(body_len))
             .ok_or_else(|| protocol("message length overflow"))?;
-        let mut rest: Vec<u8> = Vec::new();
-        rest.try_reserve_exact(total)
+        let mut raw: Vec<u8> = Vec::new();
+        raw.try_reserve_exact(16 + total)
             .map_err(|_| protocol("allocation failed"))?;
-        rest.resize(total, 0);
+        raw.resize(16 + total, 0);
+        raw[..16].copy_from_slice(&fixed);
         if total > 0 {
-            self.reader.read_exact(&mut rest)?;
+            self.reader.read_exact(&mut raw[16..])?;
         }
-        let mut raw: Vec<u8> = Vec::with_capacity(16 + total);
-        raw.extend_from_slice(&fixed);
-        raw.extend_from_slice(&rest);
-        parse_message(&raw)
+        parse_message(raw)
     }
 }
 
@@ -1456,6 +1580,8 @@ fn error_detail(message: &Message) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     fn response_body(code: u32, uris: &[&str], folder: Option<&str>) -> Vec<u8> {
@@ -1581,7 +1707,7 @@ mod tests {
             &body.buf,
         );
 
-        let message = parse_message(&bytes)?;
+        let message = parse_message(bytes.clone())?;
         assert_eq!(message.kind, 1);
         assert_eq!(message.path.as_deref(), Some(PORTAL_OBJECT_PATH));
         assert_eq!(message.interface.as_deref(), Some(FILE_CHOOSER_INTERFACE));
@@ -1706,7 +1832,7 @@ mod tests {
             0,
             &["file:///home/user/my%20file.png", "file:///tmp/a+b.png"],
         );
-        let message = parse_message(&bytes)?;
+        let message = parse_message(bytes.clone())?;
         assert_eq!(message.kind, 4);
         assert_eq!(message.member.as_deref(), Some("Response"));
         let response = parse_response_body(&message.body, message.little)?;
@@ -1736,8 +1862,8 @@ mod tests {
 
     #[test]
     fn malformed_inputs_are_rejected() {
-        assert!(parse_message(&[b'x'; 16]).is_err());
-        assert!(parse_message(&[b'l'; 8]).is_err());
+        assert!(parse_message(vec![b'x'; 16]).is_err());
+        assert!(parse_message(vec![b'l'; 8]).is_err());
         let bad_sig = build_message(
             4,
             1,
@@ -1745,7 +1871,7 @@ mod tests {
             &[0xFF, 0xFF, 0xFF, 0xFF],
         );
         // Parsing the header alone is fine; skipping the bogus body is not.
-        let message = parse_message(&bad_sig);
+        let message = parse_message(bad_sig.clone());
         assert!(message.is_ok());
         assert!(parse_response_body(&[1, 2, 3], true).is_err());
     }

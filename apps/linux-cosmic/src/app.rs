@@ -2419,16 +2419,33 @@ fn run_file_dialog<T: Send + 'static>(
         waker: None,
     }));
     let thread_slot = Arc::clone(&slot);
-    std::thread::spawn(move || {
-        let result = work();
-        let mut guard = thread_slot
+    let spawned = std::thread::Builder::new()
+        .name("fastconv-file-dialog".to_string())
+        .spawn(move || {
+            // Contain panics like the blocking pool does: a panicking
+            // dialog must resolve its future with an error, never hang.
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+                .unwrap_or_else(|_| {
+                    Err(FileDialogError::Io(std::io::Error::other(
+                        "file dialog panicked",
+                    )))
+                });
+            let mut guard = thread_slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.result = Some(result);
+            if let Some(waker) = guard.waker.take() {
+                waker.wake();
+            }
+        });
+    if let Err(err) = spawned {
+        // Thread-start failure reaches the picker futures as an error
+        // instead of panicking on the UI thread (std::thread::spawn).
+        let mut guard = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.result = Some(result);
-        if let Some(waker) = guard.waker.take() {
-            waker.wake();
-        }
-    });
+        guard.result = Some(Err(FileDialogError::Io(err)));
+    }
     DialogTask(slot)
 }
 
