@@ -96,7 +96,7 @@ class FastconvFfiBindingTest {
         val badField = assertThrows(FfiException.Pipeline::class.java) {
             decodeBudgetJson(
                 unwrapNativeResponse(
-                    """{"result":{"max_heavy_image_workers":2,"max_animation_workers":2,"max_cpu_video_file_workers":2,"max_scratch_bytes":"lots","max_decoded_video_frame_pool_bytes":134217728,"prefer_performance_cores":false}}"""" ,
+                    """{"result":{"max_heavy_image_workers":2,"max_animation_workers":2,"max_cpu_video_file_workers":2,"max_scratch_bytes":"lots","max_decoded_video_frame_pool_bytes":134217728,"prefer_performance_cores":false}}""" ,
                 ),
             )
         }
