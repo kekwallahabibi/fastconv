@@ -8,6 +8,7 @@
 pub mod app;
 pub(crate) mod blocking;
 pub mod branding;
+pub mod file_dialog;
 pub mod frames;
 pub mod fx_bridge;
 pub mod icons;

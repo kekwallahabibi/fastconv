@@ -21,6 +21,7 @@ use iced::{ContentFit, Element, Length, Size, Subscription, Task, Theme, keyboar
 use fastconv_domain::{GpuBackend, ImageOutputFormat, TargetVideoCodec, VideoContainerFormat};
 
 use crate::branding;
+use crate::file_dialog::FileDialog;
 use crate::frames::{
     self, BackendChoice as FramesBackendChoice, CompressionChoice as FramesCompressionChoice,
     FormatChoice, FramesCompletion, FramesDraft, FramesField,
@@ -2382,15 +2383,12 @@ pub fn boot_with_paths(paths: Vec<PathBuf>) -> (Gui, Task<Message>) {
 fn pick_files_with_task(map: fn(Option<Vec<PathBuf>>) -> Message) -> Task<Message> {
     Task::perform(
         async {
-            rfd::AsyncFileDialog::new()
-                .pick_files()
-                .await
-                .map(|handles| {
-                    handles
-                        .into_iter()
-                        .map(|handle| handle.path().to_path_buf())
-                        .collect()
-                })
+            // The portal client blocks on the session bus while the user
+            // picks, so it runs on a blocking worker (R-COSMIC-01).
+            match tokio::task::spawn_blocking(|| FileDialog::new().pick_files()).await {
+                Ok(Ok(picked)) => picked,
+                Ok(Err(_)) | Err(_) => None,
+            }
         },
         map,
     )
@@ -2403,10 +2401,10 @@ fn pick_files_task() -> Task<Message> {
 fn pick_folder_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
     Task::perform(
         async {
-            rfd::AsyncFileDialog::new()
-                .pick_folder()
-                .await
-                .map(|handle| handle.path().to_path_buf())
+            match tokio::task::spawn_blocking(|| FileDialog::new().pick_folder()).await {
+                Ok(Ok(picked)) => picked,
+                Ok(Err(_)) | Err(_) => None,
+            }
         },
         map,
     )
@@ -2415,10 +2413,10 @@ fn pick_folder_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
 fn pick_file_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
     Task::perform(
         async {
-            rfd::AsyncFileDialog::new()
-                .pick_file()
-                .await
-                .map(|handle| handle.path().to_path_buf())
+            match tokio::task::spawn_blocking(|| FileDialog::new().pick_file()).await {
+                Ok(Ok(picked)) => picked,
+                Ok(Err(_)) | Err(_) => None,
+            }
         },
         map,
     )
@@ -2428,11 +2426,14 @@ fn pick_file_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
 fn save_file_task(default_name: String, map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
     Task::perform(
         async move {
-            rfd::AsyncFileDialog::new()
-                .set_file_name(default_name)
-                .save_file()
-                .await
-                .map(|handle| handle.path().to_path_buf())
+            match tokio::task::spawn_blocking(move || {
+                FileDialog::new().set_file_name(default_name).save_file()
+            })
+            .await
+            {
+                Ok(Ok(picked)) => picked,
+                Ok(Err(_)) | Err(_) => None,
+            }
         },
         map,
     )

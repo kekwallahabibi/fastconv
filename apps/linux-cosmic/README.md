@@ -130,7 +130,8 @@ name. On X11, iced passes that one ID as both the `WM_CLASS` instance and
 class, so the desktop entry declares `StartupWMClass=com.fastconv.Fastconv`
 to keep the window and its launcher a single taskbar entry.
 
-File dialogs use the XDG Desktop Portal (`rfd` with `xdg-portal`, no GTK C
+File dialogs use the XDG Desktop Portal through the in-tree D-Bus client
+in `src/file_dialog.rs` (std-only session-bus wire protocol, no GTK C
 dependencies). Drag-and-drop is supported via Wayland/X11 window events.
 
 ## Test & lint
