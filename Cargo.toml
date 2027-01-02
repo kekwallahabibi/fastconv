@@ -49,9 +49,6 @@ license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 fc-containr = { path = "crates/deps/fc-containr", features = ["mp4", "mkv"] }
-# cudarc 0.16 is temporary until its own entry replaces it with in-tree dynlib
-# CUDA bindings; nvenc/nvdec pass raw CUcontext/CUstream handles obtained from it.
-cudarc = { version = "0.16", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12090"] }
 fastconv-domain = { path = "crates/domain" }
 fastconv-filters = { path = "crates/filters" }
 fastconv-probe = { path = "crates/probe" }

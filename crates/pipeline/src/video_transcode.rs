@@ -10212,7 +10212,7 @@ mod tests {
     #[cfg(feature = "nvenc")]
     #[test]
     fn nvenc_mkv_encode_and_reopen_preserves_decode_order() -> Result<(), PipelineError> {
-        if cudarc::driver::CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let dir = temp_dir("nvenc-mkv-bframes")?;
@@ -10772,7 +10772,7 @@ mod tests {
     #[cfg(feature = "nvenc")]
     #[test]
     fn animation_sources_use_real_nvenc_hardware() -> Result<(), PipelineError> {
-        if cudarc::driver::CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let dir = temp_dir("anim-nvenc")?;
@@ -10823,7 +10823,7 @@ mod tests {
     fn hwdecode_auto_reports_nvdec_nvenc_hardware_path() -> Result<(), PipelineError> {
         use fastconv_domain::{HardwareBackend, HardwareDecodeBackend};
 
-        if cudarc::driver::CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
 

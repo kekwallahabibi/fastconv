@@ -1,3 +1,5 @@
+#[cfg(feature = "nvenc")]
+pub(crate) mod cuda_driver;
 #[cfg(any(feature = "nvenc", all(target_os = "android", feature = "mediacodec")))]
 pub(crate) mod dynlib;
 pub mod heic;

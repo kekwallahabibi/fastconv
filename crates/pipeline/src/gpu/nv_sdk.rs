@@ -12,9 +12,8 @@
 //! It is compiled only inside the existing `#[cfg(feature = "nvenc")]`
 //! boundary of `crates/pipeline`, so default builds keep
 //! `forbid(unsafe_code)`. CUDA handles are raw `CUcontext`/`CUstream`
-//! pointers: callers obtain them from `cudarc` today (until the `cudarc`
-//! replacement entry lands) and the caller must keep the owning CUDA
-//! context alive for the encoder/decoder lifetime.
+//! pointers: callers obtain them from [`super::cuda_driver`] and must keep the
+//! owning CUDA context alive for the encoder/decoder lifetime.
 //!
 //! Struct-size assertions pin every layout to the v12/headers sizes on
 //! 64-bit targets, and the NVENC loader rejects drivers older than SDK
@@ -58,8 +57,8 @@ use self::nvenc::{
     NV_ENC_PRESET_CONFIG, NV_ENC_TUNING_INFO, NV_ENCODE_API_FUNCTION_LIST, NVENCSTATUS,
 };
 
-/// Raw CUDA context handle (`CUcontext` in the driver ABI), temporarily
-/// obtained from `cudarc` by callers.
+/// Raw CUDA context handle (`CUcontext` in the driver ABI), owned by
+/// [`super::cuda_driver::CudaContext`].
 pub(crate) type CUcontext = *mut c_void;
 /// Raw CUDA stream handle (`CUstream` in the driver ABI).
 pub(crate) type CUstream = *mut c_void;
@@ -70,8 +69,8 @@ pub(crate) type CUresult = c_int;
 /// The CUDA success result code.
 pub(crate) const CUDA_SUCCESS: CUresult = 0;
 
-/// Symbolic name for a `CUresult` code (subset of `cuda.h` used on the
-/// NVDEC path), so diagnostics keep cudarc's old symbolic form.
+/// Symbolic name for a `CUresult` code (subset of `cuda.h` used by the
+/// CUDA/NVDEC paths) so diagnostics stay symbolic.
 #[must_use]
 pub(crate) fn cu_result_name(code: CUresult) -> String {
     match code {

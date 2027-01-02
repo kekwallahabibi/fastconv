@@ -6,7 +6,10 @@ license.workspace = true
 
 [features]
 default = ["all-codecs"]
-nvenc = ["dep:cudarc"]
+# NVIDIA NVENC/NVDEC path. `libcuda.so`, `libnvidia-encode.so`, and
+# `libnvcuvid.so` are loaded at runtime via in-tree `gpu::dynlib`, so this adds
+# no external dependency.
+nvenc = []
 # Android MediaCodec/NDK path. The NDK libraries are loaded at runtime by the
 # in-tree `gpu::dynlib` module, so this adds no dependency.
 mediacodec = []
@@ -75,7 +78,6 @@ all-codecs = [
 
 [dependencies]
 fc-alac = { workspace = true, optional = true }
-cudarc = { workspace = true, optional = true }
 fastconv-domain.workspace = true
 fc-containr.workspace = true
 fc-flac = { workspace = true, features = ["par"] }
