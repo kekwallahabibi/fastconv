@@ -21,7 +21,7 @@ use iced::{ContentFit, Element, Length, Size, Subscription, Task, Theme, keyboar
 use fastconv_domain::{GpuBackend, ImageOutputFormat, TargetVideoCodec, VideoContainerFormat};
 
 use crate::branding;
-use crate::file_dialog::FileDialog;
+use crate::file_dialog::{FileDialog, FileDialogError};
 use crate::frames::{
     self, BackendChoice as FramesBackendChoice, CompressionChoice as FramesCompressionChoice,
     FormatChoice, FramesCompletion, FramesDraft, FramesField,
@@ -2380,14 +2380,69 @@ pub fn boot_with_paths(paths: Vec<PathBuf>) -> (Gui, Task<Message>) {
     (gui, task)
 }
 
+/// Outcome slot shared between a dialog thread and its future.
+struct DialogSlot<T> {
+    result: Option<Result<T, FileDialogError>>,
+    waker: Option<Waker>,
+}
+
+/// Future resolved by a dedicated file-dialog thread.
+struct DialogTask<T>(Arc<Mutex<DialogSlot<T>>>);
+
+impl<T> Future for DialogTask<T> {
+    type Output = Result<T, FileDialogError>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut slot = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(result) = slot.result.take() {
+            Poll::Ready(result)
+        } else {
+            slot.waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+}
+
+/// Run one portal dialog on its own thread. Dialogs are user-paced
+/// (the portal waits indefinitely for a pick), so they must neither
+/// occupy the shared bounded blocking pool nor block process exit:
+/// the previous tokio/`rfd` setup detached dialog awaits instead of
+/// joining them, and `blocking::shutdown()` would join pool workers.
+fn run_file_dialog<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, FileDialogError> + Send + 'static,
+) -> DialogTask<T> {
+    let slot = Arc::new(Mutex::new(DialogSlot {
+        result: None,
+        waker: None,
+    }));
+    let thread_slot = Arc::clone(&slot);
+    std::thread::spawn(move || {
+        let result = work();
+        let mut guard = thread_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.result = Some(result);
+        if let Some(waker) = guard.waker.take() {
+            waker.wake();
+        }
+    });
+    DialogTask(slot)
+}
+
 fn pick_files_with_task(map: fn(Option<Vec<PathBuf>>) -> Message) -> Task<Message> {
     Task::perform(
         async {
             // The portal client blocks on the session bus while the user
-            // picks, so it runs on a blocking worker (R-COSMIC-01).
-            match crate::blocking::spawn_blocking(|| FileDialog::new().pick_files()).await {
-                Ok(Ok(picked)) => picked,
-                Ok(Err(_)) | Err(_) => None,
+            // picks, so it runs on a dedicated dialog thread (R-COSMIC-01).
+            match run_file_dialog(|| FileDialog::new().pick_files()).await {
+                Ok(picked) => picked,
+                Err(err) => {
+                    eprintln!("file dialog failed: {err}");
+                    None
+                }
             }
         },
         map,
@@ -2401,9 +2456,12 @@ fn pick_files_task() -> Task<Message> {
 fn pick_folder_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
     Task::perform(
         async {
-            match crate::blocking::spawn_blocking(|| FileDialog::new().pick_folder()).await {
-                Ok(Ok(picked)) => picked,
-                Ok(Err(_)) | Err(_) => None,
+            match run_file_dialog(|| FileDialog::new().pick_folder()).await {
+                Ok(picked) => picked,
+                Err(err) => {
+                    eprintln!("file dialog failed: {err}");
+                    None
+                }
             }
         },
         map,
@@ -2413,9 +2471,12 @@ fn pick_folder_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
 fn pick_file_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
     Task::perform(
         async {
-            match crate::blocking::spawn_blocking(|| FileDialog::new().pick_file()).await {
-                Ok(Ok(picked)) => picked,
-                Ok(Err(_)) | Err(_) => None,
+            match run_file_dialog(|| FileDialog::new().pick_file()).await {
+                Ok(picked) => picked,
+                Err(err) => {
+                    eprintln!("file dialog failed: {err}");
+                    None
+                }
             }
         },
         map,
@@ -2426,13 +2487,14 @@ fn pick_file_task(map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
 fn save_file_task(default_name: String, map: fn(Option<PathBuf>) -> Message) -> Task<Message> {
     Task::perform(
         async move {
-            match crate::blocking::spawn_blocking(move || {
-                FileDialog::new().set_file_name(default_name).save_file()
-            })
-            .await
+            match run_file_dialog(move || FileDialog::new().set_file_name(default_name).save_file())
+                .await
             {
-                Ok(Ok(picked)) => picked,
-                Ok(Err(_)) | Err(_) => None,
+                Ok(picked) => picked,
+                Err(err) => {
+                    eprintln!("file dialog failed: {err}");
+                    None
+                }
             }
         },
         map,

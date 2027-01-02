@@ -2,8 +2,9 @@
 //! D-Bus wire client (std-only, no `rfd` dependency).
 //!
 //! The crate root already carries `#![forbid(unsafe_code)]`. The dialog flow
-//! is blocking (one dedicated `spawn_blocking` worker per dialog, see
-//! `app.rs`), which keeps the `iced` UI thread free while the user picks.
+//! is blocking (one dedicated dialog thread per dialog, spawned in
+//! `app.rs` and never joined at exit), which keeps both the `iced`
+//! UI thread and the shared blocking pool free while the user picks.
 //!
 //! Wire summary: connect to the session bus address from
 //! `DBUS_SESSION_BUS_ADDRESS` (falling back to `$XDG_RUNTIME_DIR/bus`),
@@ -90,12 +91,12 @@ fn protocol(msg: impl Into<String>) -> FileDialogError {
 // Public builder
 // ---------------------------------------------------------------------------
 
-/// One chooser filter: a label plus glob (`y=0`) or MIME (`y=1`) patterns,
-/// serialized as one `(s, a(say))` portal filter entry.
+/// One chooser filter: a label plus glob (`u=0`) or MIME (`u=1`) patterns,
+/// serialized as one `(s, a(sa(us)))` portal filter entry.
 #[derive(Debug, Clone)]
 struct Filter {
     label: String,
-    patterns: Vec<(u8, String)>,
+    patterns: Vec<(u32, String)>,
 }
 
 /// Blocking portal file chooser. Build it, then call exactly one pick
@@ -132,7 +133,7 @@ impl FileDialog {
             label: label.into(),
             patterns: patterns
                 .iter()
-                .map(|pattern| (0u8, (*pattern).to_string()))
+                .map(|pattern| (0u32, (*pattern).to_string()))
                 .collect(),
         });
         self
@@ -145,7 +146,7 @@ impl FileDialog {
             label: label.into(),
             patterns: patterns
                 .iter()
-                .map(|pattern| (1u8, (*pattern).to_string()))
+                .map(|pattern| (1u32, (*pattern).to_string()))
                 .collect(),
         });
         self
@@ -282,10 +283,11 @@ impl FileDialog {
             } else {
                 std::env::current_dir().map_or_else(|_| folder.clone(), |cwd| cwd.join(folder))
             };
-            options.push(OptionEntry::string(
-                "current_folder",
-                path_to_file_uri(&absolute, true),
-            ));
+            // The FileChooser spec types current_folder as `ay`:
+            // raw path bytes plus a trailing NUL, no URI scheme.
+            let mut folder_bytes = absolute.as_os_str().as_bytes().to_vec();
+            folder_bytes.push(0);
+            options.push(OptionEntry::Bytes("current_folder", folder_bytes));
         }
     }
 }
@@ -295,6 +297,7 @@ impl FileDialog {
 enum OptionEntry {
     Bool(&'static str, bool),
     Str(&'static str, String),
+    Bytes(&'static str, Vec<u8>),
     Filters(Vec<Filter>),
 }
 
@@ -309,7 +312,7 @@ impl OptionEntry {
 
     fn key(&self) -> &str {
         match self {
-            Self::Bool(key, _) | Self::Str(key, _) => key,
+            Self::Bool(key, _) | Self::Str(key, _) | Self::Bytes(key, _) => key,
             Self::Filters(_) => "filters",
         }
     }
@@ -440,7 +443,6 @@ impl Writer {
         self.u32_le(u32::from(value));
     }
 
-    #[cfg(test)]
     fn u32_value(&mut self, value: u32) {
         self.align(4);
         self.u32_le(value);
@@ -459,19 +461,22 @@ impl Writer {
         self.byte(0);
     }
 
-    /// Array header: returns the offset of the length placeholder so the
-    /// caller can patch it via [`Self::patch_array_len`] once elements are
-    /// written. Element bytes start after padding to `element_alignment`.
-    fn array_begin(&mut self, element_alignment: usize) -> usize {
+    /// Array header: returns `(length_placeholder, element_start)`.
+    /// Per the D-Bus spec the length counts element bytes only — the
+    /// padding needed to align the first element is NOT included
+    /// (verified against zvariant's serializer: `len = end - start`
+    /// with `start` taken after the first padding).
+    fn array_begin(&mut self, element_alignment: usize) -> (usize, usize) {
         self.align(4);
         let placeholder = self.buf.len();
         self.u32_le(0);
         self.align(element_alignment);
-        placeholder
+        let element_start = self.buf.len();
+        (placeholder, element_start)
     }
 
-    fn patch_array_len(&mut self, placeholder: usize) {
-        let len = u32::try_from(self.buf.len() - placeholder - 4).unwrap_or(u32::MAX);
+    fn patch_array_len(&mut self, placeholder: usize, element_start: usize) {
+        let len = u32::try_from(self.buf.len() - element_start).unwrap_or(u32::MAX);
         self.buf[placeholder..placeholder + 4].copy_from_slice(&len.to_le_bytes());
     }
 
@@ -488,49 +493,59 @@ impl Writer {
     #[cfg(test)]
     fn variant_string_array(&mut self, values: &[String]) {
         self.signature("as");
-        let placeholder = self.array_begin(4);
+        let (placeholder, element_start) = self.array_begin(4);
         for value in values {
             self.string(value);
         }
-        self.patch_array_len(placeholder);
+        self.patch_array_len(placeholder, element_start);
     }
 
-    /// `a(sa(say))` filters value (without the surrounding variant).
+    /// `a(sa(us))` filters value (without the surrounding variant); the
+    /// kind is a `u32` (0 = glob, 1 = MIME type) per the FileChooser spec.
     fn filters_value(&mut self, filters: &[Filter]) {
-        let outer = self.array_begin(8);
+        let (outer, outer_start) = self.array_begin(8);
         for filter in filters {
             self.align(8);
             self.string(&filter.label);
-            let inner = self.array_begin(8);
+            let (inner, inner_start) = self.array_begin(8);
             for (kind, pattern) in &filter.patterns {
                 self.align(8);
-                self.byte(*kind);
+                self.u32_value(*kind);
                 self.string(pattern);
             }
-            self.patch_array_len(inner);
+            self.patch_array_len(inner, inner_start);
         }
-        self.patch_array_len(outer);
+        self.patch_array_len(outer, outer_start);
     }
 
     fn variant_filters(&mut self, filters: &[Filter]) {
-        self.signature("a(sa(say))");
+        self.signature("a(sa(us))");
         self.filters_value(filters);
+    }
+
+    /// `ay` variant: array of bytes (element alignment 1).
+    fn variant_bytes(&mut self, bytes: &[u8]) {
+        self.signature("ay");
+        let (placeholder, element_start) = self.array_begin(1);
+        self.bytes(bytes);
+        self.patch_array_len(placeholder, element_start);
     }
 
     /// `a{sv}` dict from portal options; the array alignment is 8 because
     /// dict entries are structs.
     fn options_dict(&mut self, options: &[OptionEntry]) {
-        let placeholder = self.array_begin(8);
+        let (placeholder, element_start) = self.array_begin(8);
         for option in options {
             self.align(8);
             self.string(option.key());
             match option {
                 OptionEntry::Bool(_, value) => self.variant_bool(*value),
                 OptionEntry::Str(_, value) => self.variant_string(value),
+                OptionEntry::Bytes(_, bytes) => self.variant_bytes(bytes),
                 OptionEntry::Filters(filters) => self.variant_filters(filters),
             }
         }
-        self.patch_array_len(placeholder);
+        self.patch_array_len(placeholder, element_start);
     }
 }
 
@@ -745,7 +760,13 @@ impl<'a> Reader<'a> {
     }
 
     /// Skip exactly one value of the complete type `sig[start..]`.
-    fn skip_value(&mut self, sig: &str, start: usize) -> Result<()> {
+    fn skip_value(&mut self, sig: &str, start: usize, depth: u32) -> Result<()> {
+        // Peer-controlled signatures must not drive unbounded recursion:
+        // nested variants cost only a few bytes per level, so cap depth
+        // well within stack limits (libdbus uses 32).
+        if depth > 32 {
+            return Err(protocol("signature nesting too deep"));
+        }
         let byte = sig
             .as_bytes()
             .get(start)
@@ -772,7 +793,7 @@ impl<'a> Reader<'a> {
             }
             b'v' => {
                 let inner = self.signature()?;
-                self.skip_value(&inner, 0)?;
+                self.skip_value(&inner, 0, depth + 1)?;
             }
             b'a' => {
                 let elem_start = start + 1;
@@ -780,16 +801,19 @@ impl<'a> Reader<'a> {
                 let elem_alignment = Self::type_alignment(sig, elem_start)?;
                 let len =
                     usize::try_from(self.u32_value()?).map_err(|_| protocol("array too long"))?;
-                // The length covers the padding after the length field up
-                // to the element alignment, so `end` is fixed *before*
-                // aligning to the first element.
+                // The length counts element bytes only: align to the
+                // first element first, then `end = pos + len`.
+                self.align(elem_alignment)?;
                 let end = self
                     .pos
                     .checked_add(len)
                     .ok_or_else(|| protocol("array length overflow"))?;
-                self.align(elem_alignment)?;
                 while self.pos < end {
-                    self.skip_value(sig, elem_start)?;
+                    let before = self.pos;
+                    self.skip_value(sig, elem_start, depth)?;
+                    if self.pos == before {
+                        return Err(protocol("array element made no progress"));
+                    }
                     if self.pos > end {
                         return Err(protocol("array element overruns array"));
                     }
@@ -799,9 +823,12 @@ impl<'a> Reader<'a> {
             b'(' => {
                 self.align(8)?;
                 let end = Self::complete_type_end(sig, start)?;
+                if end <= start + 2 {
+                    return Err(protocol("empty struct type"));
+                }
                 let mut index = start + 1;
                 while index + 1 < end {
-                    self.skip_value(sig, index)?;
+                    self.skip_value(sig, index, depth + 1)?;
                     index = Self::complete_type_end(sig, index)?;
                 }
             }
@@ -813,11 +840,11 @@ impl<'a> Reader<'a> {
     /// Read an `a(s…)`-style array of strings (`as`).
     fn string_array(&mut self) -> Result<Vec<String>> {
         let len = usize::try_from(self.u32_value()?).map_err(|_| protocol("array too long"))?;
+        self.align(4)?;
         let end = self
             .pos
             .checked_add(len)
             .ok_or_else(|| protocol("array length overflow"))?;
-        self.align(4)?;
         let mut values = Vec::new();
         while self.pos < end {
             values.push(self.string()?);
@@ -905,7 +932,7 @@ fn parse_message(raw: &[u8]) -> Result<Message> {
             9 => {
                 let _ = reader.u32_value()?;
             }
-            _ => reader.skip_value(&sig, 0)?,
+            _ => reader.skip_value(&sig, 0, 0)?,
         }
     }
     let mut body_start = fields_end;
@@ -954,11 +981,11 @@ fn parse_response_body(body: &[u8], little: bool) -> Result<PortalResponse> {
     let mut reader = Reader::new(body, little);
     let code = reader.u32_value()?;
     let len = usize::try_from(reader.u32_value()?).map_err(|_| protocol("dict too long"))?;
+    reader.align(8)?;
     let end = reader
         .pos
         .checked_add(len)
         .ok_or_else(|| protocol("dict length overflow"))?;
-    reader.align(8)?;
     let mut response = PortalResponse {
         code,
         uris: Vec::new(),
@@ -971,7 +998,7 @@ fn parse_response_body(body: &[u8], little: bool) -> Result<PortalResponse> {
         match (key.as_str(), variant_sig.as_str()) {
             ("uris", "as") => response.uris = reader.string_array()?,
             ("current_folder", "s") => response.current_folder = Some(reader.string()?),
-            _ => reader.skip_value(&variant_sig, 0)?,
+            _ => reader.skip_value(&variant_sig, 0, 0)?,
         }
         if reader.pos > end {
             return Err(protocol("dict entry overruns dict"));
@@ -1118,11 +1145,17 @@ fn expected_request_path(unique_name: &str, token: &str) -> String {
 // Blocking connection
 // ---------------------------------------------------------------------------
 
+/// Aggregate caps for signals queued while awaiting a method reply:
+/// per-message byte caps alone do not bound retained memory.
+const MAX_PENDING_SIGNALS: usize = 64;
+const MAX_PENDING_SIGNAL_BYTES: usize = 64 << 20;
+
 struct Connection {
     reader: BufReader<UnixStream>,
     writer: UnixStream,
     serial: u32,
     pending_signals: VecDeque<Message>,
+    pending_signal_bytes: usize,
 }
 
 impl Connection {
@@ -1139,24 +1172,43 @@ impl Connection {
                 current_uid()
             ))));
         }
-        let mut last_error: Option<io::Error> = None;
+        let mut last_error: Option<FileDialogError> = None;
         for address in &candidates {
-            match connect_stream(address) {
-                Ok(stream) => {
-                    let mut conn = Self::authenticate(stream)?;
-                    conn.hello()?;
-                    return Ok(conn);
-                }
+            // Try the full connect+auth+Hello sequence per candidate: a
+            // socket that connects but then fails auth must not defeat
+            // the remaining fallback addresses.
+            let attempt = connect_stream(address)
+                .map_err(FileDialogError::Io)
+                .and_then(|stream| {
+                    Self::authenticate(stream).and_then(|mut conn| {
+                        conn.hello()?;
+                        Ok(conn)
+                    })
+                });
+            match attempt {
+                Ok(conn) => return Ok(conn),
                 Err(err) => last_error = Some(err),
             }
         }
-        Err(FileDialogError::SessionBusUnavailable(match last_error {
-            Some(err) => format!("{err}"),
-            None => "no unix session-bus address configured".to_string(),
-        }))
+        Err(match last_error {
+            Some(FileDialogError::Io(err)) => {
+                FileDialogError::SessionBusUnavailable(format!("{err}"))
+            }
+            Some(err) => err,
+            None => FileDialogError::SessionBusUnavailable(
+                "no unix session-bus address configured".to_string(),
+            ),
+        })
     }
 
     fn authenticate(mut stream: UnixStream) -> Result<Self> {
+        // Bound every setup phase (auth, Hello, method replies): a
+        // stale or non-answering bus must fail instead of blocking the
+        // dialog thread forever. The user-paced Response wait clears
+        // the read timeout again (see `wait_for_response`).
+        let timeout = Some(std::time::Duration::from_secs(25));
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
         let uid = current_uid().to_string();
         stream.write_all(b"\0AUTH EXTERNAL ")?;
         stream.write_all(hex_encode(uid.as_bytes()).as_bytes())?;
@@ -1182,6 +1234,7 @@ impl Connection {
             writer: stream,
             serial: 1,
             pending_signals: VecDeque::new(),
+            pending_signal_bytes: 0,
         })
     }
 
@@ -1308,15 +1361,30 @@ impl Connection {
                         None => detail,
                     }));
                 }
-                4 => self.pending_signals.push_back(message),
+                4 => {
+                    let body_len = message.body.len();
+                    if self.pending_signals.len() >= MAX_PENDING_SIGNALS
+                        || self.pending_signal_bytes + body_len > MAX_PENDING_SIGNAL_BYTES
+                    {
+                        return Err(protocol("too many queued signals"));
+                    }
+                    self.pending_signal_bytes += body_len;
+                    self.pending_signals.push_back(message);
+                }
                 _ => {}
             }
         }
     }
 
     fn wait_for_response(&mut self, request_path: &str) -> Result<PortalResponse> {
+        // The user may take arbitrarily long to pick; this wait is
+        // additionally safe because dialog work runs on a dedicated
+        // thread that process exit does not join.
+        self.reader.get_mut().set_read_timeout(None)?;
         loop {
             let message = if let Some(pending) = self.pending_signals.pop_front() {
+                self.pending_signal_bytes =
+                    self.pending_signal_bytes.saturating_sub(pending.body.len());
                 pending
             } else {
                 self.next_message()?
@@ -1419,7 +1487,7 @@ mod tests {
     fn response_body(code: u32, uris: &[&str], folder: Option<&str>) -> Vec<u8> {
         let mut body = Writer::new();
         body.u32_value(code);
-        let placeholder = body.array_begin(8);
+        let (placeholder, element_start) = body.array_begin(8);
         body.align(8);
         body.string("uris");
         body.variant_string_array(
@@ -1438,7 +1506,7 @@ mod tests {
         body.string("handle");
         body.signature("o");
         body.string("/org/freedesktop/portal/desktop/request/1_2/token");
-        body.patch_array_len(placeholder);
+        body.patch_array_len(placeholder, element_start);
         body.buf
     }
 
@@ -1550,35 +1618,45 @@ mod tests {
         assert_eq!(reader.string()?, "");
         assert_eq!(reader.string()?, "");
         let len = usize::try_from(reader.u32_value()?).map_err(|_| protocol("bad len"))?;
-        let end = reader.pos + len;
         reader.align(8)?;
+        let end = reader.pos + len;
         let mut seen: Vec<(String, String)> = Vec::new();
-        let mut filters_seen: Vec<(String, Vec<(u8, String)>)> = Vec::new();
+        let mut filters_seen: Vec<(String, Vec<(u32, String)>)> = Vec::new();
         while reader.pos < end {
             reader.align(8)?;
             let key = reader.string()?;
             let sig = reader.signature()?;
             match (key.as_str(), sig.as_str()) {
-                ("handle_token" | "current_folder", "s") => {
+                ("handle_token", "s") => {
                     seen.push((key, reader.string()?));
                 }
+                ("current_folder", "ay") => {
+                    let len =
+                        usize::try_from(reader.u32_value()?).map_err(|_| protocol("bad len"))?;
+                    let end = reader.pos + len;
+                    let mut bytes = Vec::new();
+                    while reader.pos < end {
+                        bytes.push(reader.byte()?);
+                    }
+                    seen.push((key, String::from_utf8_lossy(&bytes).into_owned()));
+                }
                 ("modal" | "multiple", "b") => seen.push((key, reader.boolean()?.to_string())),
-                ("filters", "a(sa(say))") => {
+                ("filters", "a(sa(us))") => {
                     let outer_len =
                         usize::try_from(reader.u32_value()?).map_err(|_| protocol("bad len"))?;
-                    let outer_end = reader.pos + outer_len;
                     reader.align(8)?;
+                    let outer_end = reader.pos + outer_len;
                     while reader.pos < outer_end {
                         reader.align(8)?;
                         let label = reader.string()?;
                         let inner_len = usize::try_from(reader.u32_value()?)
                             .map_err(|_| protocol("bad len"))?;
-                        let inner_end = reader.pos + inner_len;
                         reader.align(8)?;
+                        let inner_end = reader.pos + inner_len;
                         let mut patterns = Vec::new();
                         while reader.pos < inner_end {
                             reader.align(8)?;
-                            let kind = reader.byte()?;
+                            let kind = reader.u32_value()?;
                             patterns.push((kind, reader.string()?));
                         }
                         filters_seen.push((label, patterns));
@@ -1595,19 +1673,37 @@ mod tests {
         assert!(seen.contains(&("multiple".to_string(), "true".to_string())));
         assert!(seen.contains(&(
             "current_folder".to_string(),
-            "file:///home/user/Pictures/".to_string()
+            "/home/user/Pictures\0".to_string()
         )));
         assert_eq!(
             filters_seen,
             vec![
                 (
                     "Images".to_string(),
-                    vec![(0u8, "*.png".to_string()), (0u8, "*.jpg".to_string())]
+                    vec![(0u32, "*.png".to_string()), (0u32, "*.jpg".to_string())]
                 ),
-                ("Text".to_string(), vec![(1u8, "text/plain".to_string())]),
+                ("Text".to_string(), vec![(1u32, "text/plain".to_string())]),
             ]
         );
         Ok(())
+    }
+
+    #[test]
+    fn array_length_excludes_first_element_padding() {
+        // Hand-derived layout for body `""` + `""` + a{sv}{"modal": true}:
+        // string("") -> bytes 0..5; string("") -> pad to 8, bytes 8..13;
+        // dict len placeholder at 16..20, padding to 8-align = 20..24;
+        // entry: "modal" at 24 (4+5+1=10 -> 34), variant sig "b" -> 37,
+        // string("modal") 24..34, sig "b" 34..37, pad to 40, bool 40..44.
+        // Element bytes = 44-24 = 20, so the length field must be 20
+        // (the 4-byte first-element padding at 20..24 excluded).
+        let mut body = Writer::new();
+        body.string("");
+        body.string("");
+        body.options_dict(&[OptionEntry::boolean("modal", true)]);
+        assert_eq!(body.buf.len(), 44);
+        let len = u32::from_le_bytes(body.buf[16..20].try_into().unwrap_or([0; 4]));
+        assert_eq!(len, 20);
     }
 
     #[test]
@@ -1684,6 +1780,36 @@ mod tests {
         let token = next_token();
         assert!(token.starts_with("fastconv"));
         assert!(token.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'));
+    }
+
+    /// Live wire-format oracle: opens a real chooser through the portal.
+    /// A malformed `a{sv}` options dict (e.g. an array length that
+    /// includes first-element padding) makes the portal reply with an
+    /// error instead of a request handle, so receiving the handle at
+    /// all proves the marshaling. The connection is then dropped,
+    /// which cancels the portal-side dialog.
+    /// Run explicitly (externally time-bounded):
+    /// `timeout 30 cargo test -- --ignored live_open_close`
+    #[test]
+    #[ignore = "requires a live session bus with xdg-desktop-portal"]
+    fn live_open_close_roundtrip() -> Result<()> {
+        let mut conn = Connection::connect()?;
+        let token = next_token();
+        conn.add_match_response()?;
+        let options = vec![
+            OptionEntry::string("handle_token", token.as_str()),
+            OptionEntry::boolean("modal", false),
+        ];
+        let request_path = conn.call_open_file("", &options)?;
+        assert!(
+            request_path.starts_with("/org/freedesktop/portal/desktop/request/"),
+            "unexpected request path {request_path}"
+        );
+        // Dropping the connection cancels the portal request; no
+        // Response wait (and no Request.Close, which some portals do
+        // not export) is needed for the marshaling oracle.
+        drop(conn);
+        Ok(())
     }
 
     /// Live smoke test: proves session-bus auth + Hello + a portal
