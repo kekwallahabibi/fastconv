@@ -134,6 +134,62 @@ impl StreamCopy {
         if scale == 0 { 1_000_000 } else { scale }
     }
 
+    /// Returns the maximum visible end timestamp in nanoseconds across all
+    /// kept packets in `packets`, or `None` when no packet survives the edit
+    /// window with a non-negative end.
+    #[must_use]
+    pub fn max_end_ns(&self, packets: &[Packet]) -> Option<u64> {
+        let num = i128::from(self.source_timebase.num.max(1));
+        let den = i128::from(self.source_timebase.den.max(1));
+        let limit = visible_end_of(self.edit_mode);
+        let default_ns = self.spec.matroska.default_duration;
+        let mut best: Option<u64> = None;
+        for (index, packet) in packets.iter().enumerate() {
+            let pts_seconds = Seconds::from_ticks(packet.pts, num, den);
+            let duration_seconds = packet
+                .duration
+                .map(|duration| Seconds::from_unsigned_ticks(duration, num, den));
+            let Some((out_pts, end_seconds)) =
+                packet_window(self.edit_mode, pts_seconds, duration_seconds)
+            else {
+                continue;
+            };
+            // A durationless packet's window end is just its PTS; infer its
+            // frame duration (next DTS delta / DefaultDuration) for the
+            // segment end, as `exact_unit_ns` does for planning.
+            let end_seconds = if packet.duration.is_none() {
+                pts_seconds + duration_seconds_for(packets, index, self.source_timebase, default_ns)
+            } else {
+                end_seconds
+            };
+            // Positive discard padding trims the visible block end, exactly
+            // as `packet` emits it; it must not inflate the segment duration.
+            let end_seconds = match packet.discard_padding {
+                Some(padding) if padding > 0 => {
+                    end_seconds - Seconds::from_ticks(padding, num, den)
+                }
+                _ => end_seconds,
+            };
+            let clamped_end = match limit {
+                Some(end) if cmp_seconds(end_seconds, end) == std::cmp::Ordering::Greater => end,
+                _ => end_seconds,
+            };
+            // Subtract the edit base (`pts_seconds - out_pts`) in one step so
+            // rounding does not accumulate across start and duration.
+            let out_end = clamped_end - (pts_seconds - out_pts);
+            let ns = out_end.to_nanoseconds_rounded();
+            if ns > i128::from(u64::MAX) {
+                // An end beyond the u64 range cannot be written as a segment
+                // duration; omit it rather than reporting an earlier packet.
+                return None;
+            }
+            if let Ok(ns) = u64::try_from(ns) {
+                best = Some(best.map_or(ns, |cur| cur.max(ns)));
+            }
+        }
+        best
+    }
+
     /// Converts one packet, returning `None` for packets the edit window
     /// excludes entirely.
     ///
@@ -280,7 +336,7 @@ fn packet_window(
             visible_end,
         } => (base, Some(visible_start), visible_end),
     };
-    let end = duration.unwrap_or(pts);
+    let end = duration.map_or(pts, |duration| pts + duration);
     if let Some(start) = visible_start
         && cmp_seconds(end, start) != std::cmp::Ordering::Greater
         && duration.is_some()
