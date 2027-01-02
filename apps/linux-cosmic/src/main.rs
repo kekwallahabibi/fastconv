@@ -2,7 +2,11 @@
 
 //! COSMIC desktop front-end for fastconv.
 
-use std::{ffi::OsString, path::PathBuf};
+use std::{
+    ffi::OsString,
+    io::{ErrorKind, Write},
+    path::PathBuf,
+};
 
 const HELP_TEXT: &str = "\
 fastconv-cosmic — COSMIC desktop front-end for fastconv
@@ -44,8 +48,21 @@ fn main() -> iced::Result {
     let args: Vec<OsString> = std::env::args_os().skip(1).collect();
     match parse_startup_args(args) {
         StartupArgs::Help => {
-            print!("{HELP_TEXT}");
-            Ok(())
+            // `print!` panics on stdout errors (e.g. a closed pipe); report
+            // real write failures on stderr and exit non-zero instead.
+            let stdout = std::io::stdout();
+            let mut lock = stdout.lock();
+            match lock
+                .write_all(HELP_TEXT.as_bytes())
+                .and_then(|()| lock.flush())
+            {
+                Ok(()) => Ok(()),
+                Err(error) if error.kind() == ErrorKind::BrokenPipe => Ok(()),
+                Err(error) => {
+                    eprintln!("fastconv-cosmic: failed to print help: {error}");
+                    std::process::exit(1);
+                }
+            }
         }
         StartupArgs::Paths(paths) => fastconv_cosmic::app::run_with_paths(paths),
     }
