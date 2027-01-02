@@ -1,6 +1,6 @@
 // Standalone Android build: intentionally not part of the Cargo workspace.
-// The native library and UniFFI bindings are produced by
-// `scripts/build-native.sh` before Gradle assembles the app.
+// The native library is produced by `scripts/build-native.sh` (the
+// Kotlin JNI binding layer is maintained source) before Gradle assembles the app.
 pluginManagement {
     repositories {
         google()

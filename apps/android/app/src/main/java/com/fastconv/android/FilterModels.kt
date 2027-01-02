@@ -3,7 +3,7 @@ package com.fastconv.android
 /**
  * Pure-JVM filter and video-option models.
  *
- * They mirror the UniFFI records one to one but stay free of generated types,
+ * They mirror the binding-layer records one to one but stay free of FFI types,
  * so validation, the request codec and the workspace view models are unit
  * testable on the plain JVM. [FfiMapping] is the only place that translates
  * them into `uniffi.fastconv_ffi` records.

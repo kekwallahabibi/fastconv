@@ -11,9 +11,6 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 default = ["all-codecs"]
-# Pulls in UniFFI's Kotlin/Swift/etc. binding generator (`uniffi/cli`). Kept out
-# of `default` so the shipped library never links codegen-only machinery.
-bindgen = ["uniffi/cli"]
 nvenc = ["fastconv-pipeline/nvenc"]
 mediacodec = ["fastconv-pipeline/mediacodec"]
 
@@ -63,14 +60,9 @@ fastconv-domain = { path = "../domain" }
 fastconv-probe = { path = "../probe", default-features = false }
 fastconv-pipeline = { path = "../pipeline", default-features = false }
 fastconv-filters = { path = "../filters" }
-# Only the proc-macro scaffolding is needed by the library; `uniffi/cli` is
-# enabled solely through the `bindgen` feature for the binding generator.
-uniffi = { version = "0.33.0", default-features = false, features = ["macro-scaffolding"] }
-
-[[bin]]
-name = "uniffi-bindgen"
-path = "src/bin/uniffi-bindgen.rs"
-required-features = ["bindgen"]
+# The JNI/C-ABI scaffolding and JSON dispatch are in-tree (`src/jni.rs`,
+# `src/bridge.rs`, `src/json.rs`); the Kotlin binding layer is maintained
+# source under `apps/android/app/src/main/java/uniffi/fastconv_ffi/`.
 
 [dev-dependencies]
 fc-png = { path = "../deps/fc-png" }
@@ -178,9 +170,10 @@ opt-level = 3
 opt-level = 3
 
 [lints.rust]
-# UniFFI's proc-macro scaffolding emits `pub unsafe extern "C" fn` wrappers,
-# and the Unix FD bridge uses `BorrowedFd::borrow_raw` on a caller-supplied fd
-# that is immediately duplicated. Both are narrowly scoped and documented.
+# The in-tree JNI/C-ABI scaffolding (`src/jni.rs`) walks JVM function tables
+# and reads caller-owned strings, and the Unix FD bridge uses
+# `BorrowedFd::borrow_raw` on a caller-supplied fd that is immediately
+# duplicated. Both are narrowly scoped and documented.
 unsafe_code = "deny"
 
 [lints.clippy]

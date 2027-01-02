@@ -80,7 +80,7 @@ sealed class FastconvFailure(message: String, cause: Throwable? = null) : Except
             else -> sanitizeUserMessage(error.message ?: error.toString())
         }
 
-        /** Exhaustive, lossless mapping of the generated UniFFI error type. */
+        /** Exhaustive, lossless mapping of the FFI error type. */
         fun from(error: FfiException): FastconvFailure = when (error) {
             is FfiException.InvalidArgument -> InvalidArgument(error.reason)
             is FfiException.Io -> Io(error.reason)

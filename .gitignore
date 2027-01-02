@@ -1,6 +1,6 @@
 # Rust build artifacts
 /target
-# The isolated UniFFI workspace owns its own build cache. Its lockfile is
+# The isolated FFI workspace owns its own build cache. Its lockfile is
 # intentionally not checked in for this change: the feature handoff requires
 # the root Cargo.lock to remain untouched and no crates/ffi/Cargo.lock to be
 # staged. The FFI crate therefore resolves from its manifest on each build,
@@ -33,7 +33,12 @@
 /apps/android/local.properties
 /apps/android/**/build/
 /apps/android/app/src/main/jniLibs/
-/apps/android/app/src/main/java/uniffi/
+# The Kotlin JNI binding layer under `uniffi/` is maintained, committed
+# source (not generated output); only ignore hypothetical sibling output.
+/apps/android/app/src/main/java/uniffi/*
+/apps/android/app/src/main/java/uniffi/fastconv_ffi/*
+!/apps/android/app/src/main/java/uniffi/fastconv_ffi/
+!/apps/android/app/src/main/java/uniffi/fastconv_ffi/fastconv_ffi.kt
 /apps/android/gradle/wrapper/gradle-wrapper.jar
 
 # OS and editor metadata

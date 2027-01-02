@@ -17,7 +17,7 @@ import uniffi.fastconv_ffi.FfiTiffCompression
 import uniffi.fastconv_ffi.FfiVideoOptions
 
 /**
- * Converts the pure-JVM app models into the generated UniFFI records. This is
+ * Converts the pure-JVM app models into the JNI binding-layer records. This is
  * the only file that knows both worlds, so every workspace maps through here.
  */
 

@@ -1,12 +1,20 @@
-# Android FFI: building `libfastconv_ffi.so` and generating Kotlin bindings
+# Android FFI: building `libfastconv_ffi.so` and the Kotlin binding layer
 
-`crates/ffi` is the `UniFFI` bridge between the native `fastconv` crates and
-Kotlin/Swift callers. It is excluded from the root workspace and keeps its own
-lockfile, so every command below targets `crates/ffi/Cargo.toml` explicitly.
-Its dependency tree is AGPL-3.0-only compatible: `uniffi` is MPL-2.0 and the
-optional `uniffi/cli` codegen dependencies are MIT/Apache-2.0. Because
-`crates/ffi` is excluded from the root workspace, `cargo xtask verify` checks
-the licence policy of the root workspace dependency tree only, not this one.
+`crates/ffi` is the in-tree JNI/C-ABI bridge between the native `fastconv`
+crates and Kotlin callers. It is excluded from the root workspace and keeps
+its own lockfile, so every command below targets `crates/ffi/Cargo.toml`
+explicitly. The binding layer is fully in-tree — hand-written JNI
+scaffolding and JSON dispatch in `crates/ffi/src/jni.rs`/`bridge.rs`/
+`json.rs`, plus a maintained Kotlin layer — with no binding-generator or
+JNA runtime dependency. Because `crates/ffi` is excluded from the root
+workspace, `cargo xtask verify` checks the licence policy of the root
+workspace dependency tree only, not this one.
+
+Plain C callers can use the same boundary without JNI:
+`fastconv_ffi_invoke` takes a NUL-terminated JSON request and returns a
+caller-owned JSON response (release it with `fastconv_ffi_free_string`);
+`fastconv_ffi_abi_version()` reports the wire ABI version. Observer
+callbacks are JNI-only — the C ABI passes no observer.
 
 ## 1. Build the shared library
 
@@ -54,32 +62,28 @@ toolchain and fails. A `--target` build writes its library to
 `mediacodec` is an opt-in: it loads `libmediandk.so`/`libandroid.so` at runtime
 and is only compiled for Android targets.
 
-## 2. Generate the Kotlin bindings
+## 2. The Kotlin binding layer
 
-The in-tree generator is the `uniffi-bindgen` binary, built only with the
-`bindgen` feature (`uniffi/cli`). It reads the embedded `UniFFI` metadata from a
-built library, so use an **unstripped** library for this step: the shipped
-`release-mobile` profile sets `strip = true`, which removes that metadata.
+The bindings are **maintained source**, committed at
+`apps/android/app/src/main/java/uniffi/fastconv_ffi/fastconv_ffi.kt` (the
+package name is retained from the former generator so no call site
+changed). Each public function encodes one JSON request object
+(`{"op": "convert_image", …}`), calls the single JNI entry point
+`NativeBridge.nativeDispatch`, and decodes the `{"result": …}` payload —
+or throws the matching `FfiException` subclass for an `{"error": …}`
+payload. Records, enums and the observer interface mirror the Rust types
+field for field; when a Rust record changes, update the Kotlin data class
+and the `bridge.rs` codec in the same commit.
+
+Unknown keys in a request object are ignored (forward compatibility for
+additive fields); duplicate keys are rejected on both parsers.
+
+`scripts/build-native.sh` verifies the layer instead of generating it
+(`--bindings-only` runs just that check):
 
 ```sh
-# Build an unstripped library that contains the UniFFI metadata.
-cargo build --manifest-path crates/ffi/Cargo.toml \
-    --no-default-features --features all-codecs
-cargo build --manifest-path crates/ffi/Cargo.toml --features bindgen --bin uniffi-bindgen
-
-# Generate Kotlin into a directory consumed by the Android Gradle module.
-# The host library filename is platform-specific: libfastconv_ffi.so on Linux,
-# libfastconv_ffi.dylib on macOS, fastconv_ffi.dll on Windows.
-cargo run --manifest-path crates/ffi/Cargo.toml --features bindgen \
-    --bin uniffi-bindgen -- generate \
-    --library crates/ffi/target/debug/libfastconv_ffi.so \
-    --language kotlin \
-    --out-dir android/app/src/main/java
+./apps/android/scripts/build-native.sh --bindings-only
 ```
-
-Use the same library that will be packaged (same feature set) so the generated
-declarations match the compiled codecs exactly. `--language swift` works the
-same way for an iOS target.
 
 ## 3. What the bindings expose
 
@@ -102,12 +106,15 @@ same way for an iOS target.
   `FfiException.InvalidArgument`; nothing is silently ignored.
 - `convertAudio`, `transcodeVideo`, `extractFrames` and `stackImages` take a
   single request record (`FfiConvertAudioRequest`, `FfiTranscodeVideoRequest`,
-  `FfiExtractFramesRequest`, `FfiStackImagesRequest`) plus the observer. One
-  record lowers to one `RustBuffer` argument at the JNA/`libffi` boundary;
-  the former many-argument forms spilled `ByValue` structs onto the ARM64
-  stack, where `libffi` undercounts the spill area and corrupts trailing
-  arguments (`transcodeVideo` crashed with SIGSEGV on Android ARM64).
-  `convertImage` and `remuxVideo` keep their flat signatures.
+  `FfiExtractFramesRequest`, `FfiStackImagesRequest`) plus the observer, and
+  the Kotlin layer encodes the whole call as one JSON string through the
+  single JNI entry point. That keeps the machine-level argument count at
+  two (request string + observer), far under the ARM64 `AAPCS64` GP budget
+  (`R-GPU-05`): the former UniFFI/JNA many-argument forms spilled `ByValue`
+  structs onto the ARM64 stack, where `libffi` undercounts the spill area
+  and corrupts trailing arguments (`transcodeVideo` crashed with SIGSEGV
+  on Android ARM64 — HOTFIX-46). `convertImage` and `remuxVideo` keep their
+  flat Kotlin signatures but cross the same two-argument JNI entry point.
 
 FD targets have deliberate limits: audio FD always reads the first audio track
 and encodes WAV, and video/container audio is not available over FD (use path

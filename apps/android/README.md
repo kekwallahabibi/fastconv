@@ -1,14 +1,14 @@
 # fastconv for Android
 
 Native Android front end for the [fastconv](../../docs/android-ffi.md) Rust media engine.
-The app is a thin Kotlin/Compose shell around the UniFFI bridge in
+The app is a thin Kotlin/Compose shell around the in-tree JNI bridge in
 [`crates/ffi`](../../crates/ffi).
 
 ## Architecture
 
 | Layer | Location | Responsibility |
 | :--- | :--- | :--- |
-| Native engine | `crates/ffi`, `crates/pipeline` | Rust conversion pipeline exposed through UniFFI |
+| Native engine | `crates/ffi`, `crates/pipeline` | Rust conversion pipeline exposed through the hand-written JNI/JSON binding layer |
 | Bridge | `app/src/main/java/com/fastconv/android/SafMediaBridge.kt` | SAF documents ⇄ native descriptors/paths, staging, write-back |
 | Target writer | `SafTargetWriter.kt` | Publishes staged files to document, tree and MediaStore targets; applies the collision strategy |
 | Intake/routing | `IoRouting.kt`, `DocumentIdentity.kt` | Pure routing and identity rules (JVM-tested) |
@@ -17,8 +17,10 @@ The app is a thin Kotlin/Compose shell around the UniFFI bridge in
 | History | `data/HistoryRepository.kt`, `ui/history` | Recent conversions with Open/Share/delete |
 | Diagnostics | `data/BreadcrumbStore.kt`, `data/CrashReport.kt`, `ui/settings/DiagnosticsSection.kt` | Bounded breadcrumb log + previous-exit detection + plain-text crash report export |
 
-The generated UniFFI bindings live in `app/src/main/java/uniffi/` and are
-produced by `scripts/build-native.sh`; they are not committed.
+The Kotlin JNI bindings live in `app/src/main/java/uniffi/fastconv_ffi/fastconv_ffi.kt`
+(package name retained from the former generator so call sites are unchanged)
+and are committed source; `scripts/build-native.sh` verifies them but does not
+generate them. See [`docs/android-ffi.md`](../../docs/android-ffi.md).
 
 Production conversions never spawn FFmpeg; only the debug benchmark menu
 runs an ffmpeg binary for its live contender and fixture generation — the
@@ -49,11 +51,9 @@ Requirements: Rust stable with the Android targets
 JDK 21), and Gradle 8.11.1 for the one-time wrapper bootstrap (the wrapper JAR
 is not committed; afterwards `./gradlew` works).
 
-On **x86_64 build hosts** the default `all-codecs` profile also needs
-**NASM 2.15.0 or newer** on `PATH` (the script prepends `$HOME/.local/bin`
-when present). Host binding generation compiles the x86_64 `rav1e` assembly
-even for `--abi arm64-v8a`, so this depends on the *build host* architecture,
-not on the Android ABI you target. `--slim` does not need NASM.
+The `x86_64` ABI build also needs **NASM 2.15.0 or newer** on `PATH` for the
+`rav1e`/`ravd` assembly (the script prepends `$HOME/.local/bin` when present);
+an `arm64-v8a`-only build does not.
 
 Two native profiles are available through `scripts/build-native.sh` and
 `scripts/build-apk.sh`:
@@ -64,7 +64,7 @@ Two native profiles are available through `scripts/build-native.sh` and
   CPU video encoders and no JXL/AVIF/HEIC encoders.
 
 ```bash
-# Generate the Kotlin bindings and cross-compile the native library
+# Cross-compile the native library (the Kotlin bindings are in-tree source)
 ./apps/android/scripts/build-native.sh --abi arm64-v8a          # default full
 ./apps/android/scripts/build-native.sh --abi all --slim         # slim, both ABIs
 
