@@ -4,6 +4,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uniffi.fastconv_ffi.FastconvJson
 import uniffi.fastconv_ffi.FastconvJsonParser
 import uniffi.fastconv_ffi.FfiException
 import uniffi.fastconv_ffi.FfiMediaEndpoint
