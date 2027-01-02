@@ -344,6 +344,10 @@ pub struct Gui {
     /// Convert path probes still in flight. Start stays disabled until every
     /// dropped file has been classified.
     pending_probes: usize,
+    /// An `xdg-open` wait is in flight. `open_output_folder` blocks until the
+    /// file manager exits, which on some desktops is foreground-only, so only
+    /// one open-folder request may occupy a pooled worker at a time.
+    open_folder_pending: bool,
     observer: GuiExecutionObserver,
     active_job_id: Option<u64>,
     pending_batch: VecDeque<u64>,
@@ -1177,6 +1181,7 @@ impl Gui {
             status_notice: None,
             hover_note: None,
             pending_probes: 0,
+            open_folder_pending: false,
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
             pending_batch: VecDeque::new(),
@@ -3973,6 +3978,9 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::OpenOutputFolder => {
+            if state.open_folder_pending {
+                return Task::none();
+            }
             let directory = state
                 .batch_summary
                 .as_ref()
@@ -3983,6 +3991,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 "No output folder to open".clone_into(&mut state.status);
                 return Task::none();
             };
+            state.open_folder_pending = true;
             Task::perform(
                 async move {
                     match crate::blocking::spawn_blocking(move || open_output_folder(&directory))
@@ -3996,6 +4005,7 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             )
         }
         Message::OutputFolderOpened(result) => {
+            state.open_folder_pending = false;
             match result {
                 Ok(()) => "Opened output folder".clone_into(&mut state.status),
                 Err(error) => {
@@ -8895,6 +8905,7 @@ mod tests {
             status_notice: None,
             hover_note: None,
             pending_probes: 0,
+            open_folder_pending: false,
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
             pending_batch: VecDeque::new(),

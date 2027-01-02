@@ -480,6 +480,13 @@ mod tests {
         );
         gate.release();
         let deadline = Instant::now() + Duration::from_secs(10);
+        // The replacement waker must be signalled before any further poll:
+        // polling first could read Ready without ever proving the wake,
+        // letting a lost-replacement-wake regression pass silently. The
+        // worker publishes its outcome before waking, so the poll below
+        // deterministically observes Ready.
+        let woke = second.wait_until(deadline);
+        assert!(woke, "replacement waker was never signalled");
         let output = loop {
             match Pin::as_mut(&mut future).poll(&mut second_context) {
                 Poll::Ready(output) => break output,
