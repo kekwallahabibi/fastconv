@@ -835,10 +835,13 @@ fn multi_extent_accessors_charge_caller_live_bytes() -> Result<()> {
     let mut out = header;
     out.extend_from_slice(&full(*b"meta", 0, 0, &body));
     out.extend_from_slice(&bx(*b"mdat", &chunk));
-    let cap = (out.len() as u64) + 256;
+    let cap = (out.len() as u64) + 1024;
     let cfg = DecodeConfig::default().with_peak_memory_limit(cap);
     let parser = AvifParser::from_bytes_with_config(&out, &cfg)?;
-    let Err(err) = parser.primary_data_with_live(cap - 64) else {
+    let baseline = parser.primary_data_with_live(0)?;
+    assert_eq!(baseline.len(), chunk.len() * 3);
+    assert!(baseline.chunks_exact(chunk.len()).all(|part| part == chunk));
+    let Err(err) = parser.primary_data_with_live(cap - (out.len() as u64) - 64) else {
         return Err(Error::invalid(
             "multi-extent primary payload must respect caller live bytes",
         ));

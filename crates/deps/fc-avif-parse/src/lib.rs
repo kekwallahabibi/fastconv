@@ -902,8 +902,9 @@ impl<'a> AvifParser<'a> {
     }
 
     /// Same as [`Self::grid_tiles`], charging `extra_live` caller-owned bytes
-    /// against the parser's peak limit when reserving the iterator and each
-    /// multi-extent tile payload.
+    /// (excluding this parser's input source bytes, which are counted once
+    /// internally) against the parser's peak limit when reserving the iterator
+    /// and each multi-extent tile payload.
     ///
     /// # Errors
     ///
@@ -934,8 +935,9 @@ impl<'a> AvifParser<'a> {
     }
 
     /// Same as [`Self::alpha_grid_tiles`], charging `extra_live` caller-owned
-    /// bytes against the parser's peak limit when reserving the iterator and
-    /// each multi-extent tile payload.
+    /// bytes (excluding this parser's input source bytes, which are counted
+    /// once internally) against the parser's peak limit when reserving the
+    /// iterator and each multi-extent tile payload.
     ///
     /// # Errors
     ///
@@ -1013,7 +1015,8 @@ impl<'a> AvifParser<'a> {
 
     /// Returns the primary still item payload without populating the parser's
     /// internal concatenation cache, charging `extra_live` caller bytes
-    /// against the peak cap on multi-extent items.
+    /// (excluding this parser's input source bytes, which `meta.retained_bytes`
+    /// already counts once) against the peak cap on multi-extent items.
     ///
     /// # Errors
     ///
@@ -1102,7 +1105,8 @@ impl<'a> AvifParser<'a> {
 
     /// Returns the alpha still item payload without populating the parser's
     /// internal concatenation cache, charging `extra_live` caller bytes
-    /// against the peak cap on multi-extent items.
+    /// (excluding this parser's input source bytes, which `meta.retained_bytes`
+    /// already counts once) against the peak cap on multi-extent items.
     ///
     /// # Errors
     ///
@@ -1194,15 +1198,17 @@ pub struct GridTiles<'p, 'a> {
 }
 
 impl<'p> GridTiles<'p, '_> {
-    /// Heap bytes retained by this iterator's metadata index and tile list.
+    /// Non-source heap bytes retained by this iterator's metadata index,
+    /// lookup map, and tile list (excludes the parser's input slice).
     #[must_use]
     pub fn retained_bytes(&self) -> u64 {
         self.retained_bytes
     }
 
     /// Reads the next tile payload while charging `extra_live` caller-owned
-    /// bytes (on top of this iterator's retained bytes) against the parser's
-    /// peak limit before concatenating multi-extent tiles.
+    /// bytes (excluding the parser's input slice and this iterator's own
+    /// [`Self::retained_bytes`]) against the peak limit before concatenating
+    /// multi-extent tiles.
     pub fn next_with_live(&mut self, extra_live: u64) -> Option<Result<Cow<'p, [u8]>>> {
         let tile_id = *self.tile_ids.get(self.next)?;
         self.next += 1;
@@ -1231,13 +1237,19 @@ impl<'p> GridTiles<'p, '_> {
                         .map(Cow::Borrowed)
                         .ok_or_else(|| Error::invalid("grid tile extent out of bounds"))
                 }),
-            _ => match self.retained_bytes.checked_add(extra_live) {
-                Some(live) => self
-                    .parser
-                    .concat_extents_with_live(item, live)
-                    .map(Cow::Owned),
-                None => Err(Error::resource("grid tile memory budget overflow")),
-            },
+            _ => {
+                let source_len = u64::try_from(self.parser.data.len()).unwrap_or(u64::MAX);
+                match source_len
+                    .checked_add(self.retained_bytes)
+                    .and_then(|v| v.checked_add(extra_live))
+                {
+                    Some(live) => self
+                        .parser
+                        .concat_extents_with_live(item, live)
+                        .map(Cow::Owned),
+                    None => Err(Error::resource("grid tile memory budget overflow")),
+                }
+            }
         };
         if tile.is_err() {
             self.next = self.tile_ids.len();
@@ -2032,7 +2044,11 @@ impl AvifParser<'_> {
             .try_reserve_exact(tile_count)
             .map_err(|_| Error::resource("grid tile id allocation failed"))?;
         tile_ids.extend_from_slice(&meta.refs[dimg_index].to_ids);
-        let retained_bytes = budget.used.saturating_sub(extra_live);
+        let source_len = u64::try_from(self.data.len()).unwrap_or(u64::MAX);
+        let retained_bytes = budget
+            .used
+            .saturating_sub(extra_live)
+            .saturating_sub(source_len);
         Ok(GridTiles {
             parser: self,
             meta,
