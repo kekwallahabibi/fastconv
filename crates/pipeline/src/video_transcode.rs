@@ -136,6 +136,15 @@ fn sample_pts_us(sample_offset: u64, sample_rate: u32) -> i64 {
     )
 }
 
+/// Final decode-order sort for collected packets. The duration tie-break
+/// keeps zero-duration metadata packets (the MP3 Info/LAME tag, released
+/// last at encoder finish but stamped at the first packet's DTS) ahead of
+/// the audio packet sharing that DTS: decoders must see the tag before
+/// any audio so gapless trimming initializes from the stream start.
+fn sort_packets_decode_order(packets: &mut [ContainerPacket]) {
+    packets.sort_by_key(|packet| (packet.dts, packet.track, packet.duration));
+}
+
 /// File-relative timestamp of decoded sample `index` on the trim selector's
 /// floor-rounded grid. The edit filter uses the same floor computation, so the
 /// lead-in helper and the selector agree on where a sample lands.
@@ -6753,7 +6762,7 @@ fn transcode_file<
                     packet.track = new_index;
                 }
             }
-            packets.sort_by_key(|packet| (packet.dts, packet.track));
+            sort_packets_decode_order(&mut packets);
             let out_media = crate::video_container::ContainerMedia {
                 tracks: staged_tracks,
                 packets,
@@ -8554,6 +8563,30 @@ mod tests {
         assert_eq!(tag.pts, 0);
         assert_eq!(tag.duration, 0, "tag frame stays off the timeline");
         Ok(())
+    }
+
+    #[test]
+    fn decode_order_sort_puts_zero_duration_tag_before_same_dts_audio() {
+        // Arrival order at the final sort: audio0 (emitted during push),
+        // then the held MP3 tag (released at finish), then the rest. Both
+        // share DTS 0; the tag must sort first so decoders initialize
+        // gapless trimming before any audio sample.
+        let packet = |dts: i64, duration: u64, tag: u8| ContainerPacket {
+            track: 1,
+            pts: dts,
+            dts,
+            duration,
+            keyframe: true,
+            data: vec![tag],
+        };
+        let mut packets = vec![
+            packet(0, 24_000, 1),
+            packet(0, 0, 9),
+            packet(24_000, 24_000, 2),
+        ];
+        sort_packets_decode_order(&mut packets);
+        let order: Vec<u8> = packets.iter().map(|p| p.data[0]).collect();
+        assert_eq!(order, vec![9, 1, 2], "tag, then audio in DTS order");
     }
 
     #[test]
