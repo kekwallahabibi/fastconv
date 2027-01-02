@@ -218,6 +218,7 @@ impl FileDialog {
     /// be reached or answers with an error. User cancellation is `Ok(None)`.
     pub fn save_file(&self) -> Result<Option<PathBuf>> {
         let mut conn = Connection::connect()?;
+        conn.activate_portal()?;
         let token = next_token();
         conn.add_match_response()?;
         let request_path = conn.call_save_file(&self.title, &self.save_options(&token))?;
@@ -227,6 +228,7 @@ impl FileDialog {
 
     fn run_open(&self, multiple: bool, directory: bool) -> Result<Option<Vec<PathBuf>>> {
         let mut conn = Connection::connect()?;
+        conn.activate_portal()?;
         let token = next_token();
         conn.add_match_response()?;
         let request_path =
@@ -1301,6 +1303,27 @@ impl Connection {
         reader.string()
     }
 
+    /// Activate the portal service (`StartServiceByName`). A portal
+    /// that is installed but not running has no owner, so
+    /// `GetNameOwner` alone would fail without starting it. Must run
+    /// BEFORE `add_match_response` subscribes to `NameOwnerChanged`,
+    /// or the startup ownership transition would be queued and later
+    /// mistaken for owner loss.
+    fn activate_portal(&mut self) -> Result<()> {
+        let mut body = Writer::new();
+        body.string(PORTAL_DESTINATION);
+        body.u32_value(0);
+        let _ = self.call(
+            Some(BUS_INTERFACE),
+            BUS_OBJECT_PATH,
+            BUS_INTERFACE,
+            "StartServiceByName",
+            &fields_for_body("su"),
+            &body.buf,
+        )?;
+        Ok(())
+    }
+
     fn add_match_response(&mut self) -> Result<()> {
         // Watch both the portal's Response signals and ownership loss
         // of the portal's well-known name (portal crash/restart while
@@ -1472,12 +1495,13 @@ impl Connection {
             if message.kind == 4
                 && message.interface.as_deref() == Some("org.freedesktop.DBus")
                 && message.member.as_deref() == Some("NameOwnerChanged")
+                && message.sender.as_deref() == Some("org.freedesktop.DBus")
             {
                 let mut reader = Reader::new(&message.body, message.little);
                 let name = reader.string()?;
                 let old_owner = reader.string()?;
                 let new_owner = reader.string()?;
-                if name == PORTAL_DESTINATION && new_owner != old_owner {
+                if name == PORTAL_DESTINATION && new_owner != old_owner && !old_owner.is_empty() {
                     return Err(FileDialogError::PortalError(
                         "portal owner lost or changed".to_string(),
                     ));
