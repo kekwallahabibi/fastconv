@@ -49,7 +49,8 @@ license = "AGPL-3.0-only"
 
 [workspace.dependencies]
 fc-containr = { path = "crates/deps/fc-containr", features = ["mp4", "mkv"] }
-# Pin cudarc 0.16: nvidia-video-codec-sdk 0.4 exposes cudarc 0.16's Arc<CudaContext> in its public API.
+# cudarc 0.16 is temporary until its own entry replaces it with in-tree dynlib
+# CUDA bindings; nvenc/nvdec pass raw CUcontext/CUstream handles obtained from it.
 cudarc = { version = "0.16", default-features = false, features = ["std", "driver", "dynamic-loading", "cuda-12090"] }
 fastconv-domain = { path = "crates/domain" }
 fastconv-filters = { path = "crates/filters" }
@@ -82,7 +83,6 @@ fc-h264 = { path = "crates/deps/fc-h264", default-features = false }
 fc-vp9 = { path = "crates/deps/fc-vp9", default-features = false }
 # JPEG XL decode (`fc-jxl-dec`) and encode (`fc-jxl-enc`, including multi-frame
 # animation) are both in-tree zero-dependency crates (see workspace deps above).
-nvidia-video-codec-sdk = "0.4"
 fc-ogg = { path = "crates/deps/fc-ogg" }
 fc-vorbis = { path = "crates/deps/fc-vorbis" }
 fc-deflate = { path = "crates/deps/fc-deflate" }

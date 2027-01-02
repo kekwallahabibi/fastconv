@@ -3,6 +3,8 @@ pub(crate) mod dynlib;
 pub mod heic;
 pub mod mediacodec;
 #[cfg(feature = "nvenc")]
+pub(crate) mod nv_sdk;
+#[cfg(feature = "nvenc")]
 pub(crate) mod nvdec;
 pub mod nvenc;
 

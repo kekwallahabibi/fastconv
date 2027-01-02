@@ -21,9 +21,12 @@ mod enabled {
     use std::sync::Arc;
     use std::sync::OnceLock;
 
+    use crate::gpu::nv_sdk::{
+        CUDA_MEMCPY2D, CUDA_SUCCESS, CUcontext, CUdeviceptr, CUmemorytype, CUresult, CUstream,
+        cu_result_name, cuviddec, nvcuvid,
+    };
     use cudarc::driver::{CudaContext, CudaEvent, CudaStream, sys};
     use fastconv_domain::VideoCodec;
-    use nvidia_video_codec_sdk::sys::{cuviddec, nvcuvid};
 
     use crate::PipelineError;
     use crate::gpu::dynlib::Library;
@@ -33,7 +36,7 @@ mod enabled {
     const NV12_OUTPUT_BIT: u16 =
         1 << (cuviddec::cudaVideoSurfaceFormat::cudaVideoSurfaceFormat_NV12 as u16);
 
-    type CuResult = sys::CUresult;
+    type CuResult = CUresult;
     type GetCapsFn = unsafe extern "C" fn(*mut cuviddec::CUVIDDECODECAPS) -> CuResult;
     type CreateDecoderFn = unsafe extern "C" fn(
         *mut cuviddec::CUvideodecoder,
@@ -59,10 +62,9 @@ mod enabled {
         *mut nvcuvid::CUVIDSOURCEDATAPACKET,
     ) -> CuResult;
     type DestroyParserFn = unsafe extern "C" fn(nvcuvid::CUvideoparser) -> CuResult;
-    type LockCreateFn =
-        unsafe extern "C" fn(*mut cuviddec::CUvideoctxlock, sys::CUcontext) -> CuResult;
+    type LockCreateFn = unsafe extern "C" fn(*mut cuviddec::CUvideoctxlock, CUcontext) -> CuResult;
     type LockDestroyFn = unsafe extern "C" fn(cuviddec::CUvideoctxlock) -> CuResult;
-    type Memcpy2DFn = unsafe extern "C" fn(*const sys::CUDA_MEMCPY2D, sys::CUstream) -> CuResult;
+    type Memcpy2DFn = unsafe extern "C" fn(*const CUDA_MEMCPY2D, CUstream) -> CuResult;
 
     fn nvdec_error(reason: impl Into<String>) -> PipelineError {
         PipelineError::DecodeFailed {
@@ -72,10 +74,13 @@ mod enabled {
     }
 
     fn cu_result(status: CuResult, context: &str) -> Result<(), PipelineError> {
-        if status == CuResult::CUDA_SUCCESS {
+        if status == CUDA_SUCCESS {
             Ok(())
         } else {
-            Err(nvdec_error(format!("{context}: {status:?}")))
+            Err(nvdec_error(format!(
+                "{context}: {}",
+                cu_result_name(status)
+            )))
         }
     }
 
@@ -253,7 +258,7 @@ mod enabled {
         api: &'static CuvidApi,
         cuda_ctx: Arc<CudaContext>,
         decoder: Cell<cuviddec::CUvideodecoder>,
-        pending: VecDeque<(sys::CUdeviceptr, CudaEvent)>,
+        pending: VecDeque<(CUdeviceptr, CudaEvent)>,
         free_events: Vec<CudaEvent>,
         max_in_flight: usize,
     }
@@ -279,11 +284,11 @@ mod enabled {
         /// Records `stream` into an event and queues `ptr` for deferred unmap.
         /// The ring is drained *before* taking ownership of `ptr`, so a failure
         /// never leaves the caller's surface in two places at once.
-        fn defer(
-            &mut self,
-            ptr: sys::CUdeviceptr,
-            stream: &CudaStream,
-        ) -> Result<(), PipelineError> {
+        #[allow(
+            unsafe_code,
+            reason = "records the mapped NVDEC surface on the copy stream before deferring unmap"
+        )]
+        fn defer(&mut self, ptr: CUdeviceptr, stream: &CudaStream) -> Result<(), PipelineError> {
             while self.pending.len() >= self.max_in_flight {
                 self.release_oldest()?;
             }
@@ -312,11 +317,7 @@ mod enabled {
             unsafe_code,
             reason = "synchronizes the copy event before unmapping the CUVID video frame"
         )]
-        fn finish_one(
-            &mut self,
-            ptr: sys::CUdeviceptr,
-            event: CudaEvent,
-        ) -> Result<(), PipelineError> {
+        fn finish_one(&mut self, ptr: CUdeviceptr, event: CudaEvent) -> Result<(), PipelineError> {
             let sync = event
                 .synchronize()
                 .map_err(|err| nvdec_error(format!("cuEventSynchronize failed: {err}")));
@@ -376,7 +377,7 @@ mod enabled {
     pub(crate) struct MappedCuvidFrame<'a> {
         decoder: &'a CuvidDecoder,
         tracker: &'a RefCell<UnmapTracker>,
-        ptr: sys::CUdeviceptr,
+        ptr: CUdeviceptr,
         pitch: u32,
         geometry: Geometry,
         deferred: Cell<bool>,
@@ -424,7 +425,7 @@ mod enabled {
         pub(crate) fn copy_to_nvenc_slot_no_defer(
             &self,
             stream: &CudaStream,
-            dst: sys::CUdeviceptr,
+            dst: CUdeviceptr,
             dst_pitch: usize,
             dst_width: u32,
             dst_height: u32,
@@ -458,7 +459,7 @@ mod enabled {
                 && luma_bytes == chroma_bytes
                 && luma_bytes != 0
                 && chroma_height != 0;
-            let rects: [(sys::CUdeviceptr, sys::CUdeviceptr, usize, usize); 2] = if coalesce {
+            let rects: [(CUdeviceptr, CUdeviceptr, usize, usize); 2] = if coalesce {
                 [
                     (self.ptr, dst, luma_bytes, luma_height + chroma_height),
                     (0, 0, 0, 0),
@@ -475,17 +476,17 @@ mod enabled {
                 if width_bytes == 0 || height == 0 {
                     continue;
                 }
-                let copy = sys::CUDA_MEMCPY2D {
+                let copy = CUDA_MEMCPY2D {
                     srcXInBytes: 0,
                     srcY: 0,
-                    srcMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                    srcMemoryType: CUmemorytype::CU_MEMORYTYPE_DEVICE,
                     srcHost: ptr::null(),
                     srcDevice: src,
                     srcArray: ptr::null_mut(),
                     srcPitch: src_pitch,
                     dstXInBytes: 0,
                     dstY: 0,
-                    dstMemoryType: sys::CUmemorytype::CU_MEMORYTYPE_DEVICE,
+                    dstMemoryType: CUmemorytype::CU_MEMORYTYPE_DEVICE,
                     dstHost: ptr::null_mut(),
                     dstDevice: dst_ptr,
                     dstArray: ptr::null_mut(),
@@ -495,7 +496,8 @@ mod enabled {
                 };
                 // SAFETY: both rectangles stay inside their respective NV12
                 // allocations; the stream remains valid for the stage lifetime.
-                let status = unsafe { (api.memcpy2d)(&raw const copy, stream.cu_stream()) };
+                let status =
+                    unsafe { (api.memcpy2d)(&raw const copy, stream.cu_stream().cast::<c_void>()) };
                 if let Err(err) = cu_result(status, "cuMemcpy2DAsync (NVDEC -> NVENC) failed") {
                     if copy_accepted {
                         // The earlier copy is already queued on this stream. Drain
@@ -650,7 +652,7 @@ mod enabled {
         codec: cuviddec::cudaVideoCodec,
         source: VideoCodec,
         ctx_lock: cuviddec::CUvideoctxlock,
-        stream: sys::CUstream,
+        stream: CUstream,
         decoder: Option<CuvidDecoder>,
         geometry: Option<Geometry>,
         error: Option<PipelineError>,
@@ -1108,7 +1110,8 @@ mod enabled {
             unsafe_code,
             reason = "creates a CUVID context lock bound to the live shared CUDA context"
         )]
-        let status = unsafe { (api.lock_create)(&raw mut lock, cuda_ctx.cu_ctx()) };
+        let status =
+            unsafe { (api.lock_create)(&raw mut lock, cuda_ctx.cu_ctx().cast::<c_void>()) };
         cu_result(status, "cuvidCtxLockCreate failed")?;
         let ctx_lock = CuvidCtxLock { api, handle: lock };
 
@@ -1118,7 +1121,7 @@ mod enabled {
             codec: kind,
             source: codec,
             ctx_lock: ctx_lock.handle,
-            stream: stream.cu_stream(),
+            stream: stream.cu_stream().cast::<c_void>(),
             decoder: None,
             geometry: None,
             error: None,
