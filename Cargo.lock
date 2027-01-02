@@ -86,7 +86,6 @@ dependencies = [
  "fc-webp",
  "fc-yuv",
  "heifer",
- "nvidia-video-codec-sdk",
 ]
 
 [[package]]
@@ -312,12 +311,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "lazy_static"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
-
-[[package]]
 name = "libloading"
 version = "0.8.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -325,16 +318,6 @@ checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
 dependencies = [
  "cfg-if",
  "windows-link",
-]
-
-[[package]]
-name = "nvidia-video-codec-sdk"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1b150dfc88653e761947906dfc0ea14af16ae366cfc55122caab94381761605a"
-dependencies = [
- "cudarc",
- "lazy_static",
 ]
 
 [[package]]

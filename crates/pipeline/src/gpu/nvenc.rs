@@ -13,18 +13,10 @@ mod enabled {
     use std::thread;
     use std::time::Duration;
 
-    use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
-    use crate::staging::StagingTarget;
-    use cudarc::driver::{CudaContext, CudaStream, HostSlice, PinnedHostSlice, result, sys};
-    use fastconv_domain::{
-        GpuBackend, HardwareBackend, ImageBatchItem, ImageBatchPlan, ImageConversionReport,
-        ImageDimensions, ImageInputFormat, ImageQuality, StackFps, StackFrame, VideoCodec,
-        VideoEncodeMode, VideoRateControl,
-    };
-    use nvidia_video_codec_sdk::{
-        Bitstream, Buffer, ENCODE_API, EncodePictureParams, Encoder, EncoderInitParams,
-        EncoderInput, Session,
-        sys::nvEncodeAPI::{
+    use crate::gpu::nv_sdk::{
+        Bitstream, Buffer, EncodeAPI, EncodePictureParams, Encoder, EncoderInitParams, Session,
+        encode_api,
+        nvenc::{
             GUID, NV_ENC_BFRAME_REF_MODE, NV_ENC_BUFFER_FORMAT, NV_ENC_CAPS, NV_ENC_CAPS_PARAM,
             NV_ENC_CAPS_PARAM_VER, NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG,
             NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
@@ -39,6 +31,14 @@ mod enabled {
             NV_ENC_VUI_MATRIX_COEFFS, NV_ENC_VUI_TRANSFER_CHARACTERISTIC, NV_ENC_VUI_VIDEO_FORMAT,
             NVENCAPI_VERSION, NVENCSTATUS,
         },
+    };
+    use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
+    use crate::staging::StagingTarget;
+    use cudarc::driver::{CudaContext, CudaStream, HostSlice, PinnedHostSlice, result, sys};
+    use fastconv_domain::{
+        GpuBackend, HardwareBackend, ImageBatchItem, ImageBatchPlan, ImageConversionReport,
+        ImageDimensions, ImageInputFormat, ImageQuality, StackFps, StackFrame, VideoCodec,
+        VideoEncodeMode, VideoRateControl,
     };
 
     use super::{
@@ -329,6 +329,9 @@ mod enabled {
         width: u32,
         height: u32,
         session: Session,
+        // The in-tree `nv_sdk` encoder borrows the raw CUcontext instead of
+        // owning the `Arc<CudaContext>`, so the session keeps it alive.
+        _cuda_ctx: Arc<CudaContext>,
     }
 
     /// Maps quality (`0..=100`) to HEVC `ConstQP` (`1..=51`).
@@ -452,12 +455,11 @@ mod enabled {
         height: u32,
         qp: u32,
     ) -> Result<ActiveHevcSession, PipelineError> {
-        let encoder = Encoder::initialize_with_cuda(Arc::clone(cuda_ctx)).map_err(|err| {
-            PipelineError::GpuBackendFailed {
+        let encoder = Encoder::initialize_with_cuda_context(cuda_ctx.cu_ctx().cast::<c_void>())
+            .map_err(|err| PipelineError::GpuBackendFailed {
                 backend: GpuBackend::Nvenc,
                 reason: format!("failed to open NVENC encoder: {err}"),
-            }
-        })?;
+            })?;
         let guids = encoder
             .get_encode_guids()
             .map_err(|err| PipelineError::GpuBackendFailed {
@@ -524,6 +526,7 @@ mod enabled {
             width,
             height,
             session,
+            _cuda_ctx: Arc::clone(cuda_ctx),
         })
     }
 
@@ -935,7 +938,7 @@ mod enabled {
                     backend: GpuBackend::Nvenc,
                     reason: format!("failed to allocate NVENC input buffer: {err}"),
                 })?;
-        // `nvidia-video-codec-sdk` initializes `Buffer.pitch` to pixel width until the first
+        // in-tree `nv_sdk` initializes `Buffer.pitch` to pixel width until the first
         // `lock()` populates the actual byte stride from `NV_ENC_LOCK_INPUT_BUFFER.pitch`.
         {
             let _probe_lock = input
@@ -1325,7 +1328,7 @@ mod enabled {
         Ok(u64::try_from(heic_bytes.len()).unwrap_or(u64::MAX))
     }
 
-    // `nvidia-video-codec-sdk`'s `BufferLock::write` is marked `unsafe` because it does not
+    // in-tree `nv_sdk`'s `BufferLock::write` is marked `unsafe` because it does not
     // validate buffer bounds itself; we verify `data.len() == expected_len == pitch * height`.
     #[allow(
         unsafe_code,
@@ -1512,21 +1515,21 @@ mod enabled {
         NeedMoreInput,
     }
 
-    // NVENC SDK 0.4.0 hides `Encoder.ptr` (so `nvEncGetEncodeCaps` cannot be
-    // called on it) and panics inside `Session::drop` when a second EOS fails.
-    // This thin RAII wrapper calls `ENCODE_API` directly for the video path so
-    // capability queries work on every GPU generation and EOS/teardown errors
-    // return cleanly without panicking.
+    // The in-tree `nv_sdk` safe `Encoder` hides its handle (so
+    // `nvEncGetEncodeCaps` cannot be called on it) and its `Session::drop`
+    // flush is best-effort only. This thin RAII wrapper calls the resolved
+    // NVENC function table directly for the video path so capability queries
+    // work on every GPU generation and EOS/teardown errors return cleanly
     #[allow(
         unsafe_code,
         reason = "queries nvEncGetLastErrorString and copies the driver C string immediately"
     )]
-    fn nvenc_last_error(ptr: *mut c_void) -> Option<String> {
+    fn nvenc_last_error(api: &EncodeAPI, ptr: *mut c_void) -> Option<String> {
         if ptr.is_null() {
             return None;
         }
         // SAFETY: `ptr` is a live encoder handle opened via `open_encode_session_ex`.
-        let raw = unsafe { (ENCODE_API.get_last_error_string)(ptr) };
+        let raw = unsafe { (api.get_last_error_string)(ptr) };
         if raw.is_null() {
             return None;
         }
@@ -1536,6 +1539,7 @@ mod enabled {
     }
 
     fn nvenc_check(
+        api: &EncodeAPI,
         ptr: *mut c_void,
         status: NVENCSTATUS,
         context: &str,
@@ -1543,13 +1547,14 @@ mod enabled {
         if status == NVENCSTATUS::NV_ENC_SUCCESS {
             return Ok(());
         }
-        let detail = nvenc_last_error(ptr)
+        let detail = nvenc_last_error(api, ptr)
             .map_or_else(|| format!("{status:?}"), |msg| format!("{status:?}: {msg}"));
         Err(video_error(format!("{context}: {detail}")))
     }
 
     struct RawNvencEncoder {
         ptr: *mut c_void,
+        api: &'static EncodeAPI,
         _cuda_ctx: Arc<CudaContext>,
     }
 
@@ -1559,6 +1564,7 @@ mod enabled {
             reason = "opens an NVENC encode session via C FFI and destroys it on partial failure"
         )]
         fn open(cuda_ctx: Arc<CudaContext>) -> Result<Self, PipelineError> {
+            let api = encode_api().map_err(video_error)?;
             let mut ptr = ptr::null_mut();
             let mut params = NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS {
                 version: NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER,
@@ -1568,19 +1574,24 @@ mod enabled {
                 ..Default::default()
             };
             // SAFETY: `params` is properly versioned and `cuda_ctx` stays alive for the session.
-            let status =
-                unsafe { (ENCODE_API.open_encode_session_ex)(&raw mut params, &raw mut ptr) };
+            let status = unsafe { (api.open_encode_session_ex)(&raw mut params, &raw mut ptr) };
             if status != NVENCSTATUS::NV_ENC_SUCCESS {
                 if !ptr.is_null() {
                     // SAFETY: NVENC requires destroying a failed handle if non-null.
-                    let _destroy_status = unsafe { (ENCODE_API.destroy_encoder)(ptr) };
+                    let _destroy_status = unsafe { (api.destroy_encoder)(ptr) };
                 }
                 return Err(video_error(format!(
                     "failed to open NVENC encoder: {status:?}"
                 )));
             }
+            if ptr.is_null() {
+                return Err(video_error(
+                    "NvEncOpenEncodeSessionEx reported success with a null encoder",
+                ));
+            }
             Ok(Self {
                 ptr,
+                api,
                 _cuda_ctx: cuda_ctx,
             })
         }
@@ -1592,17 +1603,19 @@ mod enabled {
         fn get_encode_guids(&self) -> Result<Vec<GUID>, PipelineError> {
             let mut count = 0_u32;
             nvenc_check(
+                self.api,
                 self.ptr,
-                unsafe { (ENCODE_API.get_encode_guid_count)(self.ptr, &raw mut count) },
+                unsafe { (self.api.get_encode_guid_count)(self.ptr, &raw mut count) },
                 "failed to query NVENC codec count",
             )?;
             let cap = usize::try_from(count).unwrap_or(0);
             let mut guids = vec![GUID::default(); cap];
             let mut actual = 0_u32;
             nvenc_check(
+                self.api,
                 self.ptr,
                 unsafe {
-                    (ENCODE_API.get_encode_guids)(
+                    (self.api.get_encode_guids)(
                         self.ptr,
                         guids.as_mut_ptr(),
                         count,
@@ -1625,17 +1638,19 @@ mod enabled {
         ) -> Result<Vec<NV_ENC_BUFFER_FORMAT>, PipelineError> {
             let mut count = 0_u32;
             nvenc_check(
+                self.api,
                 self.ptr,
-                unsafe { (ENCODE_API.get_input_format_count)(self.ptr, guid, &raw mut count) },
+                unsafe { (self.api.get_input_format_count)(self.ptr, guid, &raw mut count) },
                 "failed to query NVENC input format count",
             )?;
             let cap = usize::try_from(count).unwrap_or(0);
             let mut formats = vec![NV_ENC_BUFFER_FORMAT::NV_ENC_BUFFER_FORMAT_UNDEFINED; cap];
             let mut actual = 0_u32;
             nvenc_check(
+                self.api,
                 self.ptr,
                 unsafe {
-                    (ENCODE_API.get_input_formats)(
+                    (self.api.get_input_formats)(
                         self.ptr,
                         guid,
                         formats.as_mut_ptr(),
@@ -1661,9 +1676,10 @@ mod enabled {
             };
             let mut value: c_int = 0;
             nvenc_check(
+                self.api,
                 self.ptr,
                 unsafe {
-                    (ENCODE_API.get_encode_caps)(self.ptr, guid, &raw mut param, &raw mut value)
+                    (self.api.get_encode_caps)(self.ptr, guid, &raw mut param, &raw mut value)
                 },
                 "failed to query NVENC codec capability",
             )?;
@@ -1706,9 +1722,10 @@ mod enabled {
                 ..Default::default()
             };
             nvenc_check(
+                self.api,
                 self.ptr,
                 unsafe {
-                    (ENCODE_API.get_encode_preset_config_ex)(
+                    (self.api.get_encode_preset_config_ex)(
                         self.ptr,
                         guid,
                         preset,
@@ -1733,8 +1750,9 @@ mod enabled {
             init_params: &mut NV_ENC_INITIALIZE_PARAMS,
         ) -> Result<RawNvencSession, PipelineError> {
             nvenc_check(
+                self.api,
                 self.ptr,
-                unsafe { (ENCODE_API.initialize_encoder)(self.ptr, init_params) },
+                unsafe { (self.api.initialize_encoder)(self.ptr, init_params) },
                 "failed to start NVENC video session",
             )?;
             Ok(RawNvencSession {
@@ -1756,7 +1774,7 @@ mod enabled {
             if !self.ptr.is_null() {
                 // SAFETY: all bitstreams and mapped resources borrow `RawNvencSession`
                 // and therefore drop before this encoder handle. Never panic on drop.
-                let _status = unsafe { (ENCODE_API.destroy_encoder)(self.ptr) };
+                let _status = unsafe { (self.api.destroy_encoder)(self.ptr) };
             }
         }
     }
@@ -1764,6 +1782,7 @@ mod enabled {
     struct RawBitstream<'a> {
         ptr: *mut c_void,
         encoder_ptr: *mut c_void,
+        api: &'static EncodeAPI,
         /// Set between a successful `NvEncLockBitstream` and a successful
         /// `NvEncUnlockBitstream`. A locked bitstream must never be destroyed.
         locked: Cell<bool>,
@@ -1783,7 +1802,7 @@ mod enabled {
                 // Retry the unlock while the encoder is still alive. If the
                 // driver keeps refusing, leak this buffer rather than destroy
                 // one it may still consider locked.
-                let status = unsafe { (ENCODE_API.unlock_bitstream)(self.encoder_ptr, self.ptr) };
+                let status = unsafe { (self.api.unlock_bitstream)(self.encoder_ptr, self.ptr) };
                 if status != NVENCSTATUS::NV_ENC_SUCCESS {
                     return;
                 }
@@ -1791,7 +1810,7 @@ mod enabled {
             }
             // SAFETY: `self.ptr` was allocated by `create_bitstream_buffer` on `encoder_ptr`.
             let _status =
-                unsafe { (ENCODE_API.destroy_bitstream_buffer)(self.encoder_ptr, self.ptr) };
+                unsafe { (self.api.destroy_bitstream_buffer)(self.encoder_ptr, self.ptr) };
         }
     }
 
@@ -1802,6 +1821,7 @@ mod enabled {
     struct RawRegisteredResource<'a> {
         reg_ptr: *mut c_void,
         encoder_ptr: *mut c_void,
+        api: &'static EncodeAPI,
         _session: std::marker::PhantomData<&'a RawNvencSession>,
     }
 
@@ -1814,7 +1834,7 @@ mod enabled {
             // SAFETY: all mappings borrow this registration and drop first.
             if !self.reg_ptr.is_null() {
                 let _unreg =
-                    unsafe { (ENCODE_API.unregister_resource)(self.encoder_ptr, self.reg_ptr) };
+                    unsafe { (self.api.unregister_resource)(self.encoder_ptr, self.reg_ptr) };
             }
         }
     }
@@ -1826,6 +1846,7 @@ mod enabled {
         map_ptr: *mut c_void,
         pitch: u32,
         encoder_ptr: *mut c_void,
+        api: &'static EncodeAPI,
         _registered: &'a RawRegisteredResource<'a>,
     }
 
@@ -1838,7 +1859,7 @@ mod enabled {
             // SAFETY: unmapping while the encoder and registration are alive.
             if !self.map_ptr.is_null() {
                 let _unmap =
-                    unsafe { (ENCODE_API.unmap_input_resource)(self.encoder_ptr, self.map_ptr) };
+                    unsafe { (self.api.unmap_input_resource)(self.encoder_ptr, self.map_ptr) };
             }
         }
     }
@@ -1863,13 +1884,17 @@ mod enabled {
                 ..Default::default()
             };
             nvenc_check(
+                self.encoder.api,
                 self.encoder.ptr,
-                unsafe { (ENCODE_API.create_bitstream_buffer)(self.encoder.ptr, &raw mut params) },
+                unsafe {
+                    (self.encoder.api.create_bitstream_buffer)(self.encoder.ptr, &raw mut params)
+                },
                 "failed to allocate NVENC output bitstream",
             )?;
             Ok(RawBitstream {
                 ptr: params.bitstreamBuffer,
                 encoder_ptr: self.encoder.ptr,
+                api: self.encoder.api,
                 locked: Cell::new(false),
                 _session: std::marker::PhantomData,
             })
@@ -1895,13 +1920,17 @@ mod enabled {
                 ..Default::default()
             };
             nvenc_check(
+                self.encoder.api,
                 self.encoder.ptr,
-                unsafe { (ENCODE_API.register_resource)(self.encoder.ptr, &raw mut reg_params) },
+                unsafe {
+                    (self.encoder.api.register_resource)(self.encoder.ptr, &raw mut reg_params)
+                },
                 "failed to register NVENC CUDA device buffer",
             )?;
             Ok(RawRegisteredResource {
                 reg_ptr: reg_params.registeredResource,
                 encoder_ptr: self.encoder.ptr,
+                api: self.encoder.api,
                 _session: std::marker::PhantomData,
             })
         }
@@ -1923,14 +1952,18 @@ mod enabled {
                 ..Default::default()
             };
             nvenc_check(
+                self.encoder.api,
                 self.encoder.ptr,
-                unsafe { (ENCODE_API.map_input_resource)(self.encoder.ptr, &raw mut map_params) },
+                unsafe {
+                    (self.encoder.api.map_input_resource)(self.encoder.ptr, &raw mut map_params)
+                },
                 "failed to map NVENC CUDA device buffer",
             )?;
             Ok(RawMappedResource {
                 map_ptr: map_params.mappedResource,
                 pitch,
                 encoder_ptr: self.encoder.ptr,
+                api: self.encoder.api,
                 _registered: registered,
             })
         }
@@ -1961,8 +1994,9 @@ mod enabled {
                 ..Default::default()
             };
             for _ in 0..1000 {
-                let status =
-                    unsafe { (ENCODE_API.encode_picture)(self.encoder.ptr, &raw mut pic_params) };
+                let status = unsafe {
+                    (self.encoder.api.encode_picture)(self.encoder.ptr, &raw mut pic_params)
+                };
                 match status {
                     NVENCSTATUS::NV_ENC_SUCCESS => return Ok(SubmitOutcome::Ready),
                     NVENCSTATUS::NV_ENC_ERR_NEED_MORE_INPUT => {
@@ -1972,7 +2006,12 @@ mod enabled {
                         thread::sleep(Duration::from_millis(1));
                     }
                     other => {
-                        nvenc_check(self.encoder.ptr, other, "NVENC video encode failed")?;
+                        nvenc_check(
+                            self.encoder.api,
+                            self.encoder.ptr,
+                            other,
+                            "NVENC video encode failed",
+                        )?;
                     }
                 }
             }
@@ -1995,14 +2034,20 @@ mod enabled {
                 ..Default::default()
             };
             for _ in 0..1000 {
-                let status = unsafe { (ENCODE_API.encode_picture)(self.encoder.ptr, &raw mut eos) };
+                let status =
+                    unsafe { (self.encoder.api.encode_picture)(self.encoder.ptr, &raw mut eos) };
                 match status {
                     NVENCSTATUS::NV_ENC_SUCCESS => return Ok(()),
                     NVENCSTATUS::NV_ENC_ERR_ENCODER_BUSY => {
                         thread::sleep(Duration::from_millis(1));
                     }
                     other => {
-                        nvenc_check(self.encoder.ptr, other, "NVENC EOS failed")?;
+                        nvenc_check(
+                            self.encoder.api,
+                            self.encoder.ptr,
+                            other,
+                            "NVENC EOS failed",
+                        )?;
                     }
                 }
             }
@@ -2031,8 +2076,11 @@ mod enabled {
             };
             // Synchronous NVENC mode (Linux) requires blocking lock (`doNotWait = 0`).
             nvenc_check(
+                self.encoder.api,
                 self.encoder.ptr,
-                unsafe { (ENCODE_API.lock_bitstream)(self.encoder.ptr, &raw mut lock_params) },
+                unsafe {
+                    (self.encoder.api.lock_bitstream)(self.encoder.ptr, &raw mut lock_params)
+                },
                 "failed to lock NVENC bitstream",
             )?;
             bitstream.locked.set(true);
@@ -2048,8 +2096,9 @@ mod enabled {
             }
             let timestamp = lock_params.outputTimeStamp;
             let unlock = nvenc_check(
+                self.encoder.api,
                 self.encoder.ptr,
-                unsafe { (ENCODE_API.unlock_bitstream)(self.encoder.ptr, bitstream.ptr) },
+                unsafe { (self.encoder.api.unlock_bitstream)(self.encoder.ptr, bitstream.ptr) },
                 "failed to unlock NVENC bitstream",
             );
             if unlock.is_ok() {
@@ -2073,14 +2122,18 @@ mod enabled {
             };
             // Synchronous NVENC mode (Linux) requires blocking lock (`doNotWait = 0`).
             nvenc_check(
+                self.encoder.api,
                 self.encoder.ptr,
-                unsafe { (ENCODE_API.lock_bitstream)(self.encoder.ptr, &raw mut lock_params) },
+                unsafe {
+                    (self.encoder.api.lock_bitstream)(self.encoder.ptr, &raw mut lock_params)
+                },
                 "failed to lock NVENC bitstream during abort",
             )?;
             bitstream.locked.set(true);
             let unlock = nvenc_check(
+                self.encoder.api,
                 self.encoder.ptr,
-                unsafe { (ENCODE_API.unlock_bitstream)(self.encoder.ptr, bitstream.ptr) },
+                unsafe { (self.encoder.api.unlock_bitstream)(self.encoder.ptr, bitstream.ptr) },
                 "failed to unlock NVENC bitstream during abort",
             );
             if unlock.is_ok() {
@@ -2108,13 +2161,14 @@ mod enabled {
             // `CudaStream` handles stay alive for the stage. `NV_ENC_CUSTREAM_PTR`
             // is a pointer *to* `CUstream` (nvEncodeAPI.h:112).
             let status = unsafe {
-                (ENCODE_API.set_io_cuda_streams)(
+                (self.encoder.api.set_io_cuda_streams)(
                     self.encoder.ptr,
                     (&raw mut in_cu).cast::<c_void>(),
                     (&raw mut out_cu).cast::<c_void>(),
                 )
             };
             nvenc_check(
+                self.encoder.api,
                 self.encoder.ptr,
                 status,
                 "failed to bind NVENC input/output CUDA streams",
@@ -2136,7 +2190,7 @@ mod enabled {
                 };
                 // Best-effort flush on early abort; never panic and never mask the caller's error.
                 let _status =
-                    unsafe { (ENCODE_API.encode_picture)(self.encoder.ptr, &raw mut eos) };
+                    unsafe { (self.encoder.api.encode_picture)(self.encoder.ptr, &raw mut eos) };
             }
         }
     }
@@ -3916,8 +3970,8 @@ impl NvencVideoPlan {
     }
 
     #[cfg(feature = "nvenc")]
-    fn bframe_ref_mode(self) -> nvidia_video_codec_sdk::sys::nvEncodeAPI::NV_ENC_BFRAME_REF_MODE {
-        use nvidia_video_codec_sdk::sys::nvEncodeAPI::NV_ENC_BFRAME_REF_MODE;
+    fn bframe_ref_mode(self) -> crate::gpu::nv_sdk::nvenc::NV_ENC_BFRAME_REF_MODE {
+        use crate::gpu::nv_sdk::nvenc::NV_ENC_BFRAME_REF_MODE;
         if self.use_middle_b_ref {
             NV_ENC_BFRAME_REF_MODE::NV_ENC_BFRAME_REF_MODE_MIDDLE
         } else {

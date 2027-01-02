@@ -6,7 +6,7 @@ license.workspace = true
 
 [features]
 default = ["all-codecs"]
-nvenc = ["dep:cudarc", "dep:nvidia-video-codec-sdk"]
+nvenc = ["dep:cudarc"]
 # Android MediaCodec/NDK path. The NDK libraries are loaded at runtime by the
 # in-tree `gpu::dynlib` module, so this adds no dependency.
 mediacodec = []
@@ -84,7 +84,6 @@ fc-wav.workspace = true
 fc-jpeg-enc.workspace = true
 fc-jxl-dec = { workspace = true, optional = true }
 fc-jxl-enc = { workspace = true, optional = true }
-nvidia-video-codec-sdk = { workspace = true, optional = true }
 fc-ogg.workspace = true
 fc-opus.workspace = true
 fc-png.workspace = true
