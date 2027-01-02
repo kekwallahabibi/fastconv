@@ -344,10 +344,6 @@ pub struct Gui {
     /// Convert path probes still in flight. Start stays disabled until every
     /// dropped file has been classified.
     pending_probes: usize,
-    /// An `xdg-open` wait is in flight. `open_output_folder` blocks until the
-    /// file manager exits, which on some desktops is foreground-only, so only
-    /// one open-folder request may occupy a pooled worker at a time.
-    open_folder_pending: bool,
     observer: GuiExecutionObserver,
     active_job_id: Option<u64>,
     pending_batch: VecDeque<u64>,
@@ -1181,7 +1177,6 @@ impl Gui {
             status_notice: None,
             hover_note: None,
             pending_probes: 0,
-            open_folder_pending: false,
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
             pending_batch: VecDeque::new(),
@@ -1984,20 +1979,19 @@ fn release_empty_reservation(path: &Path) {
 
 /// Launch the desktop file manager on `directory`.
 ///
-/// Runs on a blocking worker: `xdg-open` is an external process, and its
-/// failure (missing binary, non-zero exit) is reported, never swallowed.
+/// Runs on a blocking worker only for the launch itself: `spawn` (not
+/// `status`) so a foreground file manager cannot hold a pooled worker —
+/// and, via it, block later folder requests — until its window closes.
+/// A launch failure (missing binary, failed exec) is reported, never
+/// swallowed; the file manager's own exit status is deliberately not
+/// awaited.
 fn open_output_folder(directory: &Path) -> Result<(), String> {
-    let status = std::process::Command::new("xdg-open")
+    match std::process::Command::new("xdg-open")
         .arg(directory)
-        .status()
-        .map_err(|error| format!("Could not open {}: {error}", directory.display()))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
-            "xdg-open failed for {} ({status})",
-            directory.display()
-        ))
+        .spawn()
+    {
+        Ok(_child) => Ok(()),
+        Err(error) => Err(format!("Could not open {}: {error}", directory.display())),
     }
 }
 
@@ -3978,9 +3972,6 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             Task::none()
         }
         Message::OpenOutputFolder => {
-            if state.open_folder_pending {
-                return Task::none();
-            }
             let directory = state
                 .batch_summary
                 .as_ref()
@@ -3991,7 +3982,6 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
                 "No output folder to open".clone_into(&mut state.status);
                 return Task::none();
             };
-            state.open_folder_pending = true;
             Task::perform(
                 async move {
                     match crate::blocking::spawn_blocking(move || open_output_folder(&directory))
@@ -4005,7 +3995,6 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             )
         }
         Message::OutputFolderOpened(result) => {
-            state.open_folder_pending = false;
             match result {
                 Ok(()) => "Opened output folder".clone_into(&mut state.status),
                 Err(error) => {
@@ -8905,7 +8894,6 @@ mod tests {
             status_notice: None,
             hover_note: None,
             pending_probes: 0,
-            open_folder_pending: false,
             observer: GuiExecutionObserver::new(),
             active_job_id: None,
             pending_batch: VecDeque::new(),
