@@ -2,7 +2,11 @@
 //! progress bar and the FX drawer. All decisions live in headless modules.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -1977,21 +1981,90 @@ fn release_empty_reservation(path: &Path) {
     }
 }
 
-/// Launch the desktop file manager on `directory`.
+struct ChildWaitState {
+    outcome: Option<Result<(), String>>,
+    waker: Option<Waker>,
+}
+
+/// Future resolving when the detached `xdg-open` waiter thread reports the
+/// child exit status. Awaited at most once (inside `Task::perform`).
+struct ChildWaitFuture {
+    shared: Arc<Mutex<ChildWaitState>>,
+}
+
+impl Future for ChildWaitFuture {
+    type Output = Result<(), String>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut state = lock_child_wait(&self.shared);
+        if let Some(outcome) = state.outcome.take() {
+            return Poll::Ready(outcome);
+        }
+        let needs_waker = match &state.waker {
+            Some(waker) => !waker.will_wake(cx.waker()),
+            None => true,
+        };
+        if needs_waker {
+            state.waker = Some(cx.waker().clone());
+        }
+        Poll::Pending
+    }
+}
+
+fn lock_child_wait(shared: &Mutex<ChildWaitState>) -> MutexGuard<'_, ChildWaitState> {
+    match shared.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+/// Launch the desktop file manager on `directory` without occupying a
+/// pooled blocking worker while it runs.
 ///
-/// Runs on a blocking worker only for the launch itself: `spawn` (not
-/// `status`) so a foreground file manager cannot hold a pooled worker —
-/// and, via it, block later folder requests — until its window closes.
-/// A launch failure (missing binary, failed exec) is reported, never
-/// swallowed; the file manager's own exit status is deliberately not
-/// awaited.
-fn open_output_folder(directory: &Path) -> Result<(), String> {
-    match std::process::Command::new("xdg-open")
+/// Launching is a quick syscall, so it happens inline; the spawned child
+/// moves to a dedicated waiter thread (outside the blocking pool, never
+/// joined by pool shutdown — a foreground file manager may outlive the
+/// GUI) that `wait()`s to reap it and publish its exit status through
+/// [`ChildWaitFuture`], so non-zero exits still surface as errors and no
+/// zombie is left behind. Later folder requests launch immediately
+/// regardless of an earlier file-manager window.
+fn launch_open_output_folder(directory: &Path) -> Result<ChildWaitFuture, String> {
+    let mut child = std::process::Command::new("xdg-open")
         .arg(directory)
         .spawn()
-    {
-        Ok(_child) => Ok(()),
-        Err(error) => Err(format!("Could not open {}: {error}", directory.display())),
+        .map_err(|error| format!("Could not open {}: {error}", directory.display()))?;
+    let shared = Arc::new(Mutex::new(ChildWaitState {
+        outcome: None,
+        waker: None,
+    }));
+    let waiter_shared = Arc::clone(&shared);
+    let waiter_directory = directory.to_path_buf();
+    match std::thread::Builder::new()
+        .name("fastconv-xdg-open-waiter".to_owned())
+        .spawn(move || {
+            let outcome = match child.wait() {
+                Ok(status) if status.success() => Ok(()),
+                Ok(status) => Err(format!(
+                    "xdg-open failed for {} ({status})",
+                    waiter_directory.display()
+                )),
+                Err(error) => Err(format!(
+                    "Could not open {}: {error}",
+                    waiter_directory.display()
+                )),
+            };
+            let waker = {
+                let mut state = lock_child_wait(&waiter_shared);
+                state.outcome = Some(outcome);
+                state.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }) {
+        // Detached by design: the handle is dropped, never joined.
+        Ok(_handle) => Ok(ChildWaitFuture { shared }),
+        Err(error) => Err(format!("Could not start xdg-open waiter: {error}")),
     }
 }
 
@@ -3984,11 +4057,9 @@ pub fn update(state: &mut Gui, message: Message) -> Task<Message> {
             };
             Task::perform(
                 async move {
-                    match crate::blocking::spawn_blocking(move || open_output_folder(&directory))
-                        .await
-                    {
-                        Ok(result) => result,
-                        Err(error) => Err(format!("open folder task failed: {error}")),
+                    match launch_open_output_folder(&directory) {
+                        Ok(future) => future.await,
+                        Err(error) => Err(error),
                     }
                 },
                 Message::OutputFolderOpened,
