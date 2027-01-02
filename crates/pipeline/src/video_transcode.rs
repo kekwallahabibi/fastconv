@@ -2836,14 +2836,26 @@ impl StreamingAudioEncoder {
                 loop {
                     match encoder.next_packet() {
                         Ok(data) => {
+                            // The held first packet is the Info/LAME tag
+                            // frame: metadata, not audio. Keep it off the
+                            // container timeline (zero duration, no sample
+                            // offset advance), matching the raw MP3 demuxer,
+                            // so it cannot shift every audio packet by one
+                            // frame against the video.
+                            let first = *sample_offset == 0 && held_tag.is_none();
                             let pts = sample_pts_us(*sample_offset, *rate);
                             let next_pts =
                                 sample_pts_us(sample_offset.saturating_add(*frame_samples), *rate);
-                            let duration = u64::try_from(next_pts.saturating_sub(pts))
-                                .unwrap_or(1)
-                                .max(1);
-                            let first = *sample_offset == 0 && held_tag.is_none();
-                            *sample_offset = sample_offset.saturating_add(*frame_samples);
+                            let duration = if first {
+                                0
+                            } else {
+                                u64::try_from(next_pts.saturating_sub(pts))
+                                    .unwrap_or(1)
+                                    .max(1)
+                            };
+                            if !first {
+                                *sample_offset = sample_offset.saturating_add(*frame_samples);
+                            }
                             let packet = ContainerPacket {
                                 track: 0,
                                 pts,
@@ -3085,9 +3097,9 @@ impl StreamingAudioEncoder {
                 encoder.finish();
                 let mut out = Vec::new();
                 // `finish()` finalizes the Info tag's frame and byte counts.
-                // Replace the held placeholder before the muxer sees it. When
-                // the frame is too small for an identifiable tag the encoder
-                // emits none, and the held packet is real audio.
+                // Replace the held placeholder before the muxer sees it. (The
+                // encoder always emits a tag frame now; the fallback keeps
+                // the held packet's bytes if that ever changes.)
                 if let Some(mut held) = held_tag.take() {
                     if let Some(tag) = encoder.lame_tag_frame() {
                         held.data = tag.to_vec();
@@ -8514,6 +8526,33 @@ mod tests {
             "streaming AAC must emit packets before finish so the bounded queue bounds memory"
         );
         assert!(packets.iter().all(|packet| packet.duration > 0));
+        Ok(())
+    }
+
+    #[test]
+    fn streaming_mp3_tag_packet_stays_off_timeline() -> Result<(), PipelineError> {
+        // The held Info/LAME tag frame is metadata: it must carry zero
+        // duration and must not shift the first audio packet off pts 0
+        // (at tiny bitrates the bumped tag frame previously did both).
+        let samples = sine(48_000, 48_000, 2);
+        let (mut encoder, _) = StreamingAudioEncoder::start(
+            TargetAudioCodec::Mp3,
+            2,
+            48_000,
+            default_config(TargetAudioCodec::Mp3),
+        )?;
+        let pushed = encoder.push(&samples)?;
+        let finished = encoder.finish(false)?;
+        assert!(!pushed.is_empty(), "audio packets expected from push");
+        assert_eq!(pushed[0].pts, 0, "first audio packet starts at 0");
+        assert!(
+            pushed.iter().all(|packet| packet.duration > 0),
+            "audio packets keep positive durations"
+        );
+        // finish() emits the held tag placeholder first.
+        let tag = &finished[0];
+        assert_eq!(tag.pts, 0);
+        assert_eq!(tag.duration, 0, "tag frame stays off the timeline");
         Ok(())
     }
 
