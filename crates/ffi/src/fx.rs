@@ -1,4 +1,4 @@
-//! FX and advanced-option records for the `UniFFI` bridge.
+//! FX and advanced-option records for the FFI bridge.
 //!
 //! Every record validates strictly into a `fastconv-domain` type: an invalid
 //! or contradictory combination is rejected with [`FfiError::InvalidArgument`],
@@ -46,7 +46,7 @@ fn invalid(reason: impl Into<String>) -> FfiError {
 // ---------------------------------------------------------------------------
 
 /// Resize strategy for [`FfiScale`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FfiScaleFit {
     /// Set both axes exactly.
     Exact,
@@ -60,7 +60,7 @@ pub enum FfiScaleFit {
 
 /// A scale request. `width`/`height` must be present exactly where `fit` uses
 /// them and absent where it derives them; a zero axis is always rejected.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FfiScale {
     pub width: Option<u32>,
     pub height: Option<u32>,
@@ -126,7 +126,7 @@ impl FfiScale {
 }
 
 /// An explicit crop rectangle in source pixels.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FfiCrop {
     pub width: u32,
     pub height: u32,
@@ -153,7 +153,7 @@ impl FfiCrop {
 }
 
 /// An 8-bit RGB colour.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FfiRgbColor {
     pub r: u8,
     pub g: u8,
@@ -163,7 +163,7 @@ pub struct FfiRgbColor {
 /// A pad request. Offsets are optional and must be given together; a colour
 /// may be given either as `#RRGGBB`/named text or as explicit RGB bytes, never
 /// both.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FfiPad {
     pub width: u32,
     pub height: u32,
@@ -215,7 +215,7 @@ impl FfiPad {
 }
 
 /// A fully validated spatial filter chain: crop -> rotate/flip -> scale -> pad.
-#[derive(Debug, Clone, PartialEq, Eq, Default, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FfiSpatialFilter {
     pub scale: Option<FfiScale>,
     pub crop: Option<FfiCrop>,
@@ -388,7 +388,7 @@ fn trim_range(
 }
 
 /// Temporal video filter request (trim, target FPS and/or speed).
-#[derive(Debug, Clone, Copy, PartialEq, Default, uniffi::Record)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FfiTemporalFilter {
     pub start_ms: Option<u64>,
     pub end_ms: Option<u64>,
@@ -433,7 +433,7 @@ pub(crate) struct AudioRequest {
 }
 
 /// Audio filter request (trim, speed and/or volume).
-#[derive(Debug, Clone, Copy, PartialEq, Default, uniffi::Record)]
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct FfiAudioFilter {
     pub start_ms: Option<u64>,
     pub end_ms: Option<u64>,
@@ -508,7 +508,7 @@ impl FfiAudioFilter {
 }
 
 /// Effort/speed tradeoff for image encoders that expose a compression level.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FfiCompressionLevel {
     Fast,
     Balanced,
@@ -527,7 +527,7 @@ impl From<FfiCompressionLevel> for CompressionLevel {
 
 /// TIFF compression family requested over the FFI. Effort for `Deflate` is
 /// carried separately by [`FfiImageOptions::compression_level`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FfiTiffCompression {
     Deflate,
     Lzw,
@@ -547,7 +547,7 @@ impl From<FfiTiffCompression> for TiffCompressionKind {
 }
 
 /// Chroma subsampling for JPEG/AVIF requested over the FFI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FfiChromaSubsampling {
     Yuv420,
     Yuv444,
@@ -568,7 +568,7 @@ impl From<FfiChromaSubsampling> for ChromaSubsampling {
 /// non-Deflate TIFF) are rejected by the domain validator
 /// (`validate_encode_options` via `resolve_cpu_with_options` /
 /// `prepare_image_batch_with_options`), never silently dropped.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FfiImageOptions {
     pub compression_level: Option<FfiCompressionLevel>,
     pub tiff_compression: Option<FfiTiffCompression>,
@@ -588,7 +588,7 @@ impl FfiImageOptions {
 }
 
 /// Lossless PCM sample depth requested over the FFI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FfiAudioBitDepth {
     Int8,
     Int16,
@@ -620,7 +620,7 @@ pub(crate) struct AudioOptions {
 }
 
 /// Advanced audio encoding options (rate, channels, depth, bitrate, track).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Record)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FfiAudioOptions {
     pub sample_rate: Option<u32>,
     pub channels: Option<u16>,
@@ -684,7 +684,7 @@ pub(crate) struct VideoOptions {
 }
 
 /// Advanced video encoding options (audio overrides and animation loop count).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, uniffi::Record)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FfiVideoOptions {
     pub audio_bitrate_kbps: Option<u32>,
     pub audio_sample_rate: Option<u32>,

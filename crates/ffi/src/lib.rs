@@ -1,23 +1,28 @@
-//! `UniFFI` bridge for `fastconv`.
+//! In-tree FFI bridge for `fastconv`.
 //!
 //! The library deliberately exposes the same two-stage architecture as the
 //! native crates: `probe` validates external inputs exactly once and the
 //! `pipeline` executes the resulting validated plan. No backend silently
 //! degrades to CPU, and no external process is spawned.
+//!
+//! Kotlin reaches these functions through the JNI entry point in
+//! [`jni`], plain C callers through `fastconv_ffi_invoke`; both send JSON
+//! requests that [`bridge`] decodes into the owned records below. The
+//! public Rust functions keep their exact signatures so host tests (and
+//! embedders) call them directly.
 
-// UniFFI exported functions must accept owned, FFI-convertible arguments; a
-// reference to a Rust-owned `String`/record cannot cross the generated ABI.
-// Every fallible export documents its single `FfiError` type in prose below.
+// The JSON dispatch layer decodes requests into owned records, so exported
+// functions accept owned, FFI-convertible arguments; a reference to a
+// Rust-owned `String`/record cannot cross the boundary. Every fallible
+// export documents its single `FfiError` type in prose below.
 #![allow(
     clippy::needless_pass_by_value,
-    reason = "UniFFI exported functions require owned FFI-convertible arguments"
+    reason = "exported functions require owned FFI-convertible arguments decoded by the JSON dispatch layer"
 )]
 #![allow(
     clippy::missing_errors_doc,
     reason = "every exported fallible function returns the documented FfiError enum"
 )]
-
-uniffi::setup_scaffolding!();
 
 use std::fs::{self, File, OpenOptions};
 use std::num::{NonZeroU16, NonZeroU32, NonZeroU64};
@@ -34,7 +39,10 @@ use fastconv_domain::{
 use fastconv_pipeline::{ExecutionContext, ExecutionObserver, PipelineError};
 use fastconv_probe::{RequestedVideoCodec, ValidatedInputFd, ValidatedOutputFd, validate_fd_pair};
 
+mod bridge;
 mod fx;
+mod jni;
+mod json;
 
 pub use fx::{
     FfiAudioBitDepth, FfiAudioFilter, FfiAudioOptions, FfiChromaSubsampling, FfiCompressionLevel,
@@ -49,7 +57,7 @@ use std::os::fd::BorrowedFd;
 
 /// Errors crossing the FFI boundary. Every variant carries a human-readable
 /// reason so callers never have to guess which backend or codec was rejected.
-#[derive(Debug, uniffi::Error)]
+#[derive(Debug)]
 pub enum FfiError {
     InvalidArgument {
         reason: String,
@@ -296,7 +304,7 @@ impl From<std::io::Error> for FfiError {
 }
 
 /// Validated limits mirrored into an FFI-friendly record.
-#[derive(Debug, Clone, Copy, uniffi::Record)]
+#[derive(Debug, Clone, Copy)]
 pub struct FfiResourceBudget {
     pub max_heavy_image_workers: u64,
     pub max_animation_workers: u64,
@@ -343,14 +351,12 @@ impl FfiResourceBudget {
 }
 
 /// Desktop resource budget, exposed for callers that do not need a custom cap.
-#[uniffi::export]
 #[must_use]
 pub fn default_resource_budget() -> FfiResourceBudget {
     FfiResourceBudget::from_domain(ResourceBudget::desktop_default())
 }
 
 /// Mobile resource budget derived from the device memory reported by the host.
-#[uniffi::export]
 #[must_use]
 pub fn mobile_resource_budget(total_memory_bytes: Option<u64>) -> FfiResourceBudget {
     let memory = total_memory_bytes.and_then(NonZeroU64::new);
@@ -362,7 +368,7 @@ pub fn mobile_resource_budget(total_memory_bytes: Option<u64>) -> FfiResourceBud
 /// The snapshot comes from `fastconv_pipeline`, which derives every entry from
 /// the same `cfg!(feature = ...)` predicates that gate the codec modules, so a
 /// caller can never be told a format is available when it was compiled out.
-#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FfiCompiledCapabilities {
     /// `all-codecs`, `mobile-99-jxl`, `mobile-99`, `mobile-99-hw` or `custom`.
     pub profile_name: String,
@@ -380,7 +386,6 @@ pub struct FfiCompiledCapabilities {
 }
 
 /// Reports every codec/container/backend compiled into this build.
-#[uniffi::export]
 #[must_use]
 pub fn compiled_capabilities() -> FfiCompiledCapabilities {
     let capabilities = fastconv_pipeline::compiled_capabilities();
@@ -402,7 +407,6 @@ pub fn compiled_capabilities() -> FfiCompiledCapabilities {
 }
 
 /// Callback interface bridged to [`fastconv_pipeline::ExecutionObserver`].
-#[uniffi::export(callback_interface)]
 pub trait FfiExecutionObserver: Send + Sync {
     fn on_progress(&self, completed: u64, total: Option<u64>);
     fn is_cancelled(&self) -> bool;
@@ -439,7 +443,7 @@ impl ExecutionObserver for ObserverBridge {
 /// therefore its cursor, so concurrent use of the same description is unsafe
 /// for both the caller and the conversion. Path targets keep the pipeline's
 /// staged publication semantics; FD targets are owned by the caller.
-#[derive(Debug, uniffi::Enum)]
+#[derive(Debug)]
 pub enum FfiMediaEndpoint {
     Path { path: String },
     Fd { fd: i32, display_name: String },
@@ -727,7 +731,7 @@ fn audio_quality(value: Option<u8>) -> Result<AudioRateControl, FfiError> {
 }
 
 /// Detected GPU backends and CPU summary of the current host.
-#[derive(Debug, uniffi::Record)]
+#[derive(Debug)]
 pub struct FfiHardwareInfo {
     pub cpu_model: String,
     pub architecture: String,
@@ -737,7 +741,7 @@ pub struct FfiHardwareInfo {
     pub mediacodec_encode_codecs: Vec<String>,
 }
 
-#[derive(Debug, uniffi::Record)]
+#[derive(Debug)]
 pub struct FfiDetectedBackend {
     pub name: String,
     pub capability: String,
@@ -745,7 +749,6 @@ pub struct FfiDetectedBackend {
     pub evidence: String,
 }
 
-#[uniffi::export]
 pub fn probe_hardware() -> Result<FfiHardwareInfo, FfiError> {
     let hardware = fastconv_probe::detect_host_hardware()?;
     Ok(FfiHardwareInfo {
@@ -761,15 +764,16 @@ pub fn probe_hardware() -> Result<FfiHardwareInfo, FfiError> {
                 evidence: backend.evidence().to_owned(),
             })
             .collect(),
-        mediacodec_encode_codecs: fastconv_pipeline::gpu::mediacodec::probe_hardware_encode_codecs()
-            .into_iter()
-            .map(str::to_owned)
-            .collect(),
+        mediacodec_encode_codecs: fastconv_pipeline::gpu::mediacodec::probe_hardware_encode_codecs(
+        )
+        .into_iter()
+        .map(str::to_owned)
+        .collect(),
     })
 }
 
 /// Compact description of a probed media file.
-#[derive(Debug, uniffi::Record)]
+#[derive(Debug)]
 pub struct FfiMediaInfo {
     pub kind: String,
     pub format: String,
@@ -861,7 +865,6 @@ fn media_family(label: &str) -> MediaFamily {
     }
 }
 
-#[uniffi::export]
 pub fn probe_media(endpoint: FfiMediaEndpoint) -> Result<FfiMediaInfo, FfiError> {
     let label = match &endpoint {
         FfiMediaEndpoint::Path { path } => path.clone(),
@@ -957,7 +960,6 @@ pub fn probe_media(endpoint: FfiMediaEndpoint) -> Result<FfiMediaInfo, FfiError>
 
 /// Converts one image, by path or by FD, under an explicit resource budget.
 #[allow(clippy::too_many_arguments)]
-#[uniffi::export]
 pub fn convert_image(
     source: FfiMediaEndpoint,
     target: FfiMediaEndpoint,
@@ -1043,13 +1045,15 @@ pub fn convert_image(
 
 /// Bundled [`convert_audio`] arguments.
 ///
-/// All parameters travel in one record so the `JNA`/`libffi` call carries a
-/// single `RustBuffer` argument instead of one `ByValue` struct per
-/// parameter: `libffi` on ARM64 undercounts the spilled stack slots of
-/// many-argument calls, which corrupted trailing arguments and crashed
-/// `transcode_video` on Android. The observer stays a separate parameter
-/// because callback interfaces cannot be record fields.
-#[derive(Debug, uniffi::Record)]
+/// All parameters travel in one record so this entry point stays a
+/// two-argument call (record + observer) at the Rust boundary — the
+/// `R-GPU-05` lesson from HOTFIX-46, where `libffi` on ARM64 undercounted
+/// the spilled stack slots of many-argument `UniFFI` calls, corrupted
+/// trailing arguments and crashed `transcode_video` on Android. The
+/// observer stays a separate parameter because callback interfaces cannot
+/// be record fields. (The JNI transport itself is a single JSON string
+/// plus observer — see `jni`.)
+#[derive(Debug)]
 pub struct FfiConvertAudioRequest {
     pub source: FfiMediaEndpoint,
     pub target: FfiMediaEndpoint,
@@ -1066,7 +1070,6 @@ pub struct FfiConvertAudioRequest {
     clippy::too_many_lines,
     reason = "one exported entry point owns option validation plus the path and FD execution branches"
 )]
-#[uniffi::export]
 pub fn convert_audio(
     request: FfiConvertAudioRequest,
     observer: Option<Box<dyn FfiExecutionObserver>>,
@@ -1202,7 +1205,6 @@ pub fn convert_audio(
 }
 
 /// Stream-copies one video container, by path or by FD.
-#[uniffi::export]
 pub fn remux_video(
     source: FfiMediaEndpoint,
     target: FfiMediaEndpoint,
@@ -1251,10 +1253,8 @@ pub fn remux_video(
     Ok(format!("{report:?}"))
 }
 
-/// Bundled [`transcode_video`] arguments; see [`FfiConvertAudioRequest`] for
-/// why every parameter travels in one record instead of as separate
-/// `ByValue` arguments at the `JNA`/`libffi` boundary.
-#[derive(Debug, uniffi::Record)]
+/// Bundled [`transcode_video`] arguments; see [`FfiConvertAudioRequest`].
+#[derive(Debug)]
 pub struct FfiTranscodeVideoRequest {
     pub source: FfiMediaEndpoint,
     pub target: FfiMediaEndpoint,
@@ -1277,7 +1277,6 @@ pub struct FfiTranscodeVideoRequest {
     clippy::too_many_lines,
     reason = "one exported entry point reconciles every filter/option record before planning and execution"
 )]
-#[uniffi::export]
 pub fn transcode_video(
     request: FfiTranscodeVideoRequest,
     observer: Option<Box<dyn FfiExecutionObserver>>,
@@ -1507,10 +1506,8 @@ pub fn transcode_video(
     Ok(format!("{report:?}"))
 }
 
-/// Bundled [`extract_frames`] arguments; see [`FfiConvertAudioRequest`] for
-/// why every parameter travels in one record instead of as separate
-/// `ByValue` arguments at the `JNA`/`libffi` boundary.
-#[derive(Debug, uniffi::Record)]
+/// Bundled [`extract_frames`] arguments; see [`FfiConvertAudioRequest`].
+#[derive(Debug)]
 pub struct FfiExtractFramesRequest {
     pub source: FfiMediaEndpoint,
     pub output_dir: String,
@@ -1525,7 +1522,6 @@ pub struct FfiExtractFramesRequest {
 }
 
 /// Extracts still frames from a video or animated image.
-#[uniffi::export]
 pub fn extract_frames(
     request: FfiExtractFramesRequest,
     observer: Option<Box<dyn FfiExecutionObserver>>,
@@ -1617,10 +1613,8 @@ pub fn extract_frames(
     Ok(format!("{report:?}"))
 }
 
-/// Bundled [`stack_images`] arguments; see [`FfiConvertAudioRequest`] for
-/// why every parameter travels in one record instead of as separate
-/// `ByValue` arguments at the `JNA`/`libffi` boundary.
-#[derive(Debug, uniffi::Record)]
+/// Bundled [`stack_images`] arguments; see [`FfiConvertAudioRequest`].
+#[derive(Debug)]
 pub struct FfiStackImagesRequest {
     pub sources: Vec<String>,
     pub target: String,
@@ -1639,7 +1633,6 @@ pub struct FfiStackImagesRequest {
     clippy::too_many_lines,
     reason = "one exported entry point resolves the stack scale twice and builds the fixed normalization filter"
 )]
-#[uniffi::export]
 pub fn stack_images(
     request: FfiStackImagesRequest,
     observer: Option<Box<dyn FfiExecutionObserver>>,

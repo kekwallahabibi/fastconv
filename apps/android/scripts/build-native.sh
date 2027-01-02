@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Cross-compiles the fastconv UniFFI library for Android and generates the
-# Kotlin bindings consumed by the Gradle app.
+# Cross-compiles the fastconv native library for Android. The Kotlin
+# binding layer (`app/src/main/java/uniffi/fastconv_ffi/fastconv_ffi.kt`) is
+# maintained source checked into the repo and verified (not generated) here.
 #
 # Usage:
 #   scripts/build-native.sh [--abi arm64-v8a|x86_64|all] [--slim|--full]
@@ -40,15 +41,16 @@ SKIP_BINDINGS=false
 
 usage() {
     cat <<'EOF'
-Cross-compile fastconv for Android and generate the UniFFI Kotlin bindings.
+Cross-compile fastconv for Android (the Kotlin JNI binding layer is
+maintained source under app/src/main/java/uniffi/fastconv_ffi/).
 
 Options:
   --abi <arm64-v8a|x86_64|all>  Target ABI (default: arm64-v8a)
   --slim                       Slim mobile-99-hw profile instead of the default
   --full                       Alias for the default all-codecs profile
   --api-level <N>              Android API level for the NDK clang wrapper (default: 26)
-  --bindings-only              Only build the host library and Kotlin bindings
-  --skip-bindings              Only cross-compile the native library
+  --bindings-only              Only verify the in-tree Kotlin binding layer
+  --skip-bindings              Accepted no-op (bindings are source, not generated)
   -h, --help                   Show this help
 EOF
 }
@@ -175,32 +177,25 @@ find_toolchain() {
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/crates/ffi/target}"
 
-case "$HOST_OS" in
-    Darwin) HOST_LIB="$TARGET_DIR/debug/libfastconv_ffi.dylib" ;;
-    *)      HOST_LIB="$TARGET_DIR/debug/libfastconv_ffi.so" ;;
-esac
+BINDINGS_FILE="$APP_JAVA_DIR/uniffi/fastconv_ffi/fastconv_ffi.kt"
 
-generate_bindings() {
-    echo "==> building unstripped host library (features: $FEATURES)" >&2
-    # `release-mobile` strips symbols/metadata, so bindgen must read a host
-    # debug build: UniFFI needs the library's exported metadata intact.
-    cargo build \
-        --manifest-path "$FFI_MANIFEST" \
-        --lib \
-        --no-default-features \
-        --features "$FEATURES"
-    [[ -f "$HOST_LIB" ]] || {
-        echo "error: expected host library at $HOST_LIB" >&2
+verify_bindings() {
+    # The Kotlin binding layer is maintained source (the JNI entry point and
+    # the observer adapter methods must exist verbatim for the native
+    # library's name lookups). Fail loudly if it is missing or truncated.
+    [[ -s "$BINDINGS_FILE" ]] || {
+        echo "error: in-tree Kotlin binding layer missing at $BINDINGS_FILE" >&2
         exit 1
     }
-    echo "==> generating Kotlin bindings from $HOST_LIB" >&2
-    mkdir -p "$APP_JAVA_DIR"
-    cargo run \
-        --manifest-path "$FFI_MANIFEST" \
-        --no-default-features \
-        --features bindgen \
-        --bin uniffi-bindgen -- \
-        generate --library "$HOST_LIB" --language kotlin --out-dir "$APP_JAVA_DIR"
+    grep -q 'external fun nativeDispatch' "$BINDINGS_FILE" || {
+        echo "error: $BINDINGS_FILE lacks the nativeDispatch JNI entry point" >&2
+        exit 1
+    }
+    grep -q 'fun onProgress(completed: Long' "$BINDINGS_FILE" || {
+        echo "error: $BINDINGS_FILE lacks the JNI observer adapter" >&2
+        exit 1
+    }
+    echo "==> verified in-tree Kotlin binding layer: $BINDINGS_FILE" >&2
 }
 
 build_abi() {
@@ -269,7 +264,7 @@ build_abi() {
 }
 
 if "$BINDINGS_ONLY"; then
-    generate_bindings
+    verify_bindings
 else
     if [[ "$ABI" == "all" ]]; then
         build_abi arm64-v8a
@@ -278,6 +273,6 @@ else
         build_abi "$ABI"
     fi
     if ! "$SKIP_BINDINGS"; then
-        generate_bindings
+        verify_bindings
     fi
 fi

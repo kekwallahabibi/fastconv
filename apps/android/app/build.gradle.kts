@@ -6,11 +6,11 @@ plugins {
     alias(libs.plugins.kotlin.compose)
 }
 
-// Only package ABIs that actually ship a conversion engine. JNA's AAR
-// carries x86_64/armeabi-v7a natives, but build-native.sh installs
-// libfastconv_ffi.so only for the ABIs it built; without this filter the
-// APK would advertise unsupported ABIs and fail at the first native call.
-// x86_64 is included whenever the script has built it.
+// Only package ABIs that actually ship a conversion engine:
+// build-native.sh installs libfastconv_ffi.so only for the ABIs it
+// built; without this filter the APK would advertise unsupported
+// ABIs and fail at the first native call. x86_64 is included
+// whenever the script has built it.
 val packagedAbis = listOf("arm64-v8a", "x86_64")
     .filter { project.file("src/main/jniLibs/$it/libfastconv_ffi.so").isFile }
     .ifEmpty { listOf("arm64-v8a") }
@@ -102,13 +102,8 @@ dependencies {
     implementation(libs.androidx.documentfile)
     implementation(libs.kotlinx.coroutines.android)
 
-    // `@aar` selects the Android variant of JNA; the version stays catalog-owned.
-    implementation("net.java.dev.jna:jna:${libs.versions.jna.get()}@aar")
-
     testImplementation(libs.junit)
     testImplementation(libs.kotlinx.coroutines.test)
-    // Host-JVM tests need the plain jar, not the Android AAR.
-    testImplementation(libs.jna)
 }
 
 // Stages the bundled debug ffmpeg before native libraries are merged into

@@ -13,7 +13,7 @@ import uniffi.fastconv_ffi.FfiTemporalFilter
 import uniffi.fastconv_ffi.FfiVideoOptions
 
 /**
- * Thin, injectable facade over the generated UniFFI API. Production code uses
+ * Thin, injectable facade over the JNI binding-layer API. Production code uses
  * [NativeFastconvEngine]; unit tests use [FakeFastconvEngine].
  */
 interface FastconvEngine {

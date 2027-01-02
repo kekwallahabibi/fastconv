@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Builds a fastconv Android APK: cross-compiles the native UniFFI library,
-# generates the Kotlin bindings and runs the Gradle assemble task.
+# Builds a fastconv Android APK: cross-compiles the native library,
+# verifies the in-tree Kotlin JNI binding layer and runs the Gradle
+# assemble task.
 #
 # Usage:
 #   scripts/build-apk.sh [--abi arm64-v8a|x86_64|all] [--slim|--full]

@@ -15,7 +15,6 @@ navigationCompose = "2.8.7"
 datastore = "1.1.1"
 documentfile = "1.0.1"
 coroutines = "1.10.2"
-jna = "5.17.0"
 junit = "4.13.2"
 
 [libraries]
@@ -35,10 +34,6 @@ compose-material-icons-core = { module = "androidx.compose.material:material-ico
 
 kotlinx-coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
 kotlinx-coroutines-test = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-test", version.ref = "coroutines" }
-
-# The AAR variant ships the Android native JNA dispatcher; the plain JVM jar is
-# only needed by local unit tests running on the host JVM.
-jna = { module = "net.java.dev.jna:jna", version.ref = "jna" }
 
 junit = { module = "junit:junit", version.ref = "junit" }
 

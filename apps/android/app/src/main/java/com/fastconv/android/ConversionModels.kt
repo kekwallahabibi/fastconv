@@ -173,7 +173,7 @@ data class ConversionProgress(
 
 /**
  * Cancellation/progress callback handed to the executor. Kept independent of
- * the generated UniFFI types so the coordinator and its tests stay pure JVM.
+ * the binding-layer types so the coordinator and its tests stay pure JVM.
  */
 interface ConversionObserver {
     fun onProgress(completed: ULong, total: ULong?)
