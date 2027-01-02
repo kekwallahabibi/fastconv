@@ -21,6 +21,7 @@
     reason = "JNI/C-ABI boundary: JVM function-table slots and caller-owned strings are unsafe by definition; this module is the crate's documented FFI exception, replacing the former UniFFI-generated scaffolding"
 )]
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -123,14 +124,16 @@ unsafe fn table_fn<T>(table: *const c_void, index: usize) -> T {
 /// # Safety
 ///
 /// `env` must be a live `JNIEnv` for the current thread.
-unsafe fn clear_pending_exception(env: JniEnv) {
+unsafe fn clear_pending_exception(env: JniEnv) -> bool {
     // SAFETY: the caller guarantees `env` is live for this thread.
     let check: ExceptionCheckFn = unsafe { table_fn(*env, IDX_EXCEPTION_CHECK) };
-    if check(env) != 0 {
-        // SAFETY: same guarantee as above.
-        let clear: ExceptionClearFn = unsafe { table_fn(*env, IDX_EXCEPTION_CLEAR) };
-        clear(env);
+    if check(env) == 0 {
+        return false;
     }
+    // SAFETY: same guarantee as above.
+    let clear: ExceptionClearFn = unsafe { table_fn(*env, IDX_EXCEPTION_CLEAR) };
+    clear(env);
+    true
 }
 
 /// Builds a Java string from ASCII JSON text.
@@ -185,7 +188,87 @@ unsafe fn read_jstring(env: JniEnv, js: JString) -> Result<String, String> {
     let release_fn: ReleaseStringUtfCharsFn =
         unsafe { table_fn(*env, IDX_RELEASE_STRING_UTF_CHARS) };
     release_fn(env, js, chars);
-    String::from_utf8(copied).map_err(|_| "request string is not valid UTF-8".to_owned())
+    decode_modified_utf8(&copied)
+}
+
+/// Decodes JNI modified UTF-8 (the `GetStringUTFChars` encoding): like
+/// UTF-8, except NUL is `C0 80`, there are no 4-byte sequences, and
+/// astral characters arrive as CESU-8 surrogate pairs. The Kotlin encoder
+/// emits pure-ASCII JSON, so this matters for direct JNI callers whose
+/// raw strings contain astral characters or embedded NUL.
+fn decode_modified_utf8(bytes: &[u8]) -> Result<String, String> {
+    fn cont(bytes: &[u8], index: usize) -> Result<u32, String> {
+        let byte = bytes
+            .get(index)
+            .copied()
+            .ok_or_else(|| "truncated modified UTF-8 sequence".to_owned())?;
+        if !(0x80..0xC0).contains(&byte) {
+            return Err("invalid modified UTF-8 continuation byte".to_owned());
+        }
+        Ok(u32::from(byte & 0x3F))
+    }
+    let invalid = |what: &str| format!("request string is not valid modified UTF-8: {what}");
+    let mut out = String::with_capacity(bytes.len());
+    let mut index = 0_usize;
+    while index < bytes.len() {
+        let first = bytes[index];
+        match first {
+            0x01..=0x7F => {
+                out.push(char::from(first));
+                index = index.saturating_add(1);
+            }
+            0xC0..=0xDF => {
+                let second_at = index.saturating_add(1);
+                let value = (u32::from(first & 0x1F) << 6) | cont(bytes, second_at)?;
+                // `C0 80` is the modified-UTF-8 NUL; every other overlong
+                // two-byte form is rejected.
+                if value < 0x80 && !(first == 0xC0 && bytes.get(second_at) == Some(&0x80)) {
+                    return Err(invalid("overlong two-byte sequence"));
+                }
+                out.push(char::from_u32(value).ok_or_else(|| invalid("invalid code point"))?);
+                index = index.saturating_add(2);
+            }
+            0xE0..=0xEF => {
+                let read_unit = |at: usize| -> Result<u32, String> {
+                    let b0 = u32::from(
+                        *bytes
+                            .get(at)
+                            .ok_or_else(|| invalid("truncated three-byte sequence"))?,
+                    );
+                    Ok(((b0 & 0x0F) << 12)
+                        | (cont(bytes, at.saturating_add(1))? << 6)
+                        | cont(bytes, at.saturating_add(2))?)
+                };
+                let unit = read_unit(index)?;
+                if unit < 0x800 {
+                    return Err(invalid("overlong three-byte sequence"));
+                }
+                if (0xD800..0xDC00).contains(&unit) {
+                    // High surrogate: a low-surrogate triple must follow.
+                    let low_at = index.saturating_add(3);
+                    if !matches!(bytes.get(low_at), Some(0xE0..=0xEF)) {
+                        return Err(invalid("unpaired high surrogate"));
+                    }
+                    let low = read_unit(low_at)?;
+                    if !(0xDC00..0xE000).contains(&low) {
+                        return Err(invalid("unpaired high surrogate"));
+                    }
+                    let combined = 0x1_0000 + ((unit - 0xD800) << 10) + (low - 0xDC00);
+                    out.push(
+                        char::from_u32(combined).ok_or_else(|| invalid("invalid code point"))?,
+                    );
+                    index = index.saturating_add(6);
+                } else if (0xDC00..0xE000).contains(&unit) {
+                    return Err(invalid("unpaired low surrogate"));
+                } else {
+                    out.push(char::from_u32(unit).ok_or_else(|| invalid("invalid code point"))?);
+                    index = index.saturating_add(3);
+                }
+            }
+            _ => return Err(invalid("unexpected leading byte")),
+        }
+    }
+    Ok(out)
 }
 
 /// A `JniObserver` handle triple that is safe to share between threads:
@@ -252,17 +335,26 @@ impl JniObserver {
         }
         // SAFETY: `env` is live and `class` is a valid local reference.
         let get_method: GetMethodIdFn = unsafe { table_fn(*env, IDX_GET_METHOD_ID) };
+        // A failed lookup leaves a pending exception, and JNI forbids calling
+        // most functions (including the next `GetMethodID`) until it is
+        // cleared — so bail out between lookups instead of batching them.
         let on_progress = get_method(env, class, c"onProgress".as_ptr(), c"(JJZ)V".as_ptr());
+        if on_progress.is_null() {
+            // SAFETY: `class` is a local reference owned by this call.
+            let delete_local: DeleteLocalRefFn = unsafe { table_fn(*env, IDX_DELETE_LOCAL_REF) };
+            delete_local(env, class);
+            return Err(fail(
+                env,
+                global,
+                "observer does not expose onProgress(Long,Long,Boolean)",
+            ));
+        }
         let is_cancelled = get_method(env, class, c"isCancelled".as_ptr(), c"()Z".as_ptr());
         // SAFETY: `class` is a local reference owned by this call.
         let delete_local: DeleteLocalRefFn = unsafe { table_fn(*env, IDX_DELETE_LOCAL_REF) };
         delete_local(env, class);
-        if on_progress.is_null() || is_cancelled.is_null() {
-            return Err(fail(
-                env,
-                global,
-                "observer does not expose onProgress/isCancelled",
-            ));
+        if is_cancelled.is_null() {
+            return Err(fail(env, global, "observer does not expose isCancelled()"));
         }
         Ok(Self {
             vm: JniPtr(vm.cast::<c_void>()),
@@ -273,7 +365,11 @@ impl JniObserver {
     }
 
     /// Runs `call` with a `JNIEnv` for the current thread, attaching when
-    /// the thread is not yet attached to the VM.
+    /// the thread is not yet attached to the VM. A thread attached here
+    /// stays attached until it exits (`AttachedVm` detaches from its
+    /// thread-local destructor): pipeline workers poll `is_cancelled` in
+    /// hot loops, and attach/detach per poll would churn a Java `Thread`
+    /// peer on every call.
     fn with_env<R>(&self, call: impl FnOnce(JniEnv) -> R) -> Option<R> {
         // `self.vm` holds the JavaVM handle returned by GetJavaVM.
         let vm_handle = self.vm.0.cast::<*const c_void>().cast_mut();
@@ -295,11 +391,56 @@ impl JniObserver {
         if attach(vm_handle, ptr::from_mut(&mut env), ptr::null_mut()) != JNI_OK || env.is_null() {
             return None;
         }
-        let result = call(env);
-        // SAFETY: this thread was attached by us above, so detach is paired.
+        // Keep the attachment for this thread's lifetime; the guard's
+        // destructor detaches when the thread exits.
+        ATTACHED_VM.with(|slot| {
+            *slot.borrow_mut() = Some(AttachedVm(vm_handle.cast::<c_void>()));
+        });
+        Some(call(env))
+    }
+}
+
+/// A `JavaVM*` attachment owned by one thread; detaches on thread exit.
+struct AttachedVm(*mut c_void);
+
+thread_local! {
+    static ATTACHED_VM: RefCell<Option<AttachedVm>> = const { RefCell::new(None) };
+}
+
+impl Drop for AttachedVm {
+    fn drop(&mut self) {
+        let vm_handle = self.0.cast::<*const c_void>().cast_mut();
+        if vm_handle.is_null() {
+            return;
+        }
+        // SAFETY: the handle came from `GetJavaVM` on a thread this guard
+        // attached; the table layout is the standard JNIInvokeInterface_,
+        // and detach runs on that same thread from the thread-local
+        // destructor.
+        let table: *const c_void = unsafe { *vm_handle }.cast::<c_void>();
+        // SAFETY: DetachCurrentThread is slot 5 of JNIInvokeInterface_.
         let detach: DetachCurrentThreadFn = unsafe { table_fn(table, VM_DETACH_CURRENT_THREAD) };
         detach(vm_handle);
-        Some(result)
+    }
+}
+
+impl Drop for JniObserver {
+    fn drop(&mut self) {
+        let global = std::mem::replace(&mut self.global.0, ptr::null_mut());
+        if global.is_null() {
+            return;
+        }
+        // The observer box is dropped on the thread that made the JNI call
+        // (still inside `nativeDispatch`), so an env is available via
+        // `with_env`; if even that fails there is nothing safe left to do
+        // with the handle.
+        let _ = self.with_env(|env| {
+            // SAFETY: `env` is attached for this thread and `global` is the
+            // global reference created in `JniObserver::new`, deleted here
+            // exactly once (the field is nulled above).
+            let delete_global: DeleteGlobalRefFn = unsafe { table_fn(*env, IDX_DELETE_GLOBAL_REF) };
+            delete_global(env, global);
+        });
     }
 }
 
@@ -340,11 +481,16 @@ impl FfiExecutionObserver for JniObserver {
             // global reference and `method` its ()Boolean method.
             let call: CallBooleanMethodAFn = unsafe { table_fn(*env, IDX_CALL_BOOLEAN_METHOD_A) };
             let result = call(env, global, method, ptr::null());
-            // SAFETY: `env` is live; a throwing observer reads as not cancelled.
-            unsafe { clear_pending_exception(env) };
-            result != 0
+            // SAFETY: `env` is live. A throwing observer leaves the return
+            // value unspecified, so it reads as not cancelled only when no
+            // exception was actually raised.
+            let threw = unsafe { clear_pending_exception(env) };
+            !threw && result != 0
         })
-        .unwrap_or(false)
+        // Fail closed: if the JVM cannot be attached, the caller's cancel
+        // request can never be observed, so report cancelled instead of
+        // silently running the conversion to completion.
+        .unwrap_or(true)
     }
 }
 
@@ -374,30 +520,22 @@ pub extern "system" fn Java_uniffi_fastconv_1ffi_NativeBridge_nativeDispatch(
     if env.is_null() {
         return ptr::null_mut();
     }
+    // String read, observer setup and dispatch all run inside the catch:
+    // nothing may unwind across `extern "system"` into the JVM. The
+    // observer's global reference is released by `JniObserver`'s `Drop`
+    // when the boxed observer is dropped inside dispatch, on every path.
     // SAFETY: the JVM caller guarantees live handles (see above).
-    let request_text = match unsafe { read_jstring(env, request) } {
-        Ok(text) => text,
-        Err(err) => {
-            // SAFETY: `env` is live per the caller contract.
-            return unsafe { new_jstring(env, &invalid_argument_response(&err)) };
-        }
-    };
     let outcome = catch_unwind(AssertUnwindSafe(|| {
+        let request_text = match unsafe { read_jstring(env, request) } {
+            Ok(text) => text,
+            Err(err) => return invalid_argument_response(&err),
+        };
         if observer.is_null() {
             return dispatch(&request_text, None);
         }
         // SAFETY: `env`/`observer` are live per the caller contract.
         match unsafe { JniObserver::new(env, observer) } {
-            Ok(bridge) => {
-                let global = bridge.global.0;
-                let response = dispatch(&request_text, Some(Box::new(bridge)));
-                // SAFETY: `env` is live and `global` is the global reference
-                // created above; deleted exactly once, after dispatch.
-                let delete_global: DeleteGlobalRefFn =
-                    unsafe { table_fn(*env, IDX_DELETE_GLOBAL_REF) };
-                delete_global(env, global);
-                response
-            }
+            Ok(bridge) => dispatch(&request_text, Some(Box::new(bridge))),
             Err(err) => invalid_argument_response(&err),
         }
     }));
@@ -434,21 +572,50 @@ fn into_c_response(response: String) -> *mut c_char {
 /// for the duration of the call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn fastconv_ffi_invoke(request: *const c_char) -> *mut c_char {
+    // SAFETY: the callee only reads `request` under the caller's contract;
+    // the catch keeps any panic from unwinding across `extern "C"`.
+    let outcome = catch_unwind(AssertUnwindSafe(|| unsafe { invoke_inner(request) }));
+    match outcome {
+        Ok(response) => into_c_response(response),
+        Err(_) => into_c_response(error_json(&FfiError::Pipeline {
+            reason: "native operation panicked".to_owned(),
+        })),
+    }
+}
+
+/// Bounded-scan body of [`fastconv_ffi_invoke`]; see its safety contract.
+///
+/// # Safety
+///
+/// Same contract as [`fastconv_ffi_invoke`].
+unsafe fn invoke_inner(request: *const c_char) -> String {
     if request.is_null() {
-        return into_c_response(invalid_argument_response("null request"));
+        return invalid_argument_response("null request");
     }
-    // SAFETY: the caller guarantees a live NUL-terminated string.
+    // Scan at most cap+1 bytes for the terminator instead of constructing
+    // a `CStr` over an unbounded (possibly unterminated) buffer first.
+    let mut len = 0_usize;
+    loop {
+        // SAFETY: the caller guarantees a live NUL-terminated string; we
+        // stop at the terminator or one byte past the cap, whichever is
+        // first, so reads stay within cap+1 of a live buffer.
+        let byte = unsafe { request.add(len).read() };
+        if byte == 0 {
+            break;
+        }
+        len = len.saturating_add(1);
+        if len > MAX_REQUEST_BYTES {
+            return invalid_argument_response(&format!(
+                "request exceeds the maximum size of {MAX_REQUEST_BYTES} bytes"
+            ));
+        }
+    }
+    // SAFETY: the scan above found the terminator within the cap.
     let text = unsafe { CStr::from_ptr(request) };
-    if text.to_bytes().len() > MAX_REQUEST_BYTES {
-        return into_c_response(invalid_argument_response(&format!(
-            "request exceeds the maximum size of {MAX_REQUEST_BYTES} bytes"
-        )));
-    }
-    let response = match std::str::from_utf8(text.to_bytes()) {
+    match std::str::from_utf8(text.to_bytes()) {
         Ok(valid) => dispatch(valid, None),
         Err(_) => invalid_argument_response("request is not valid UTF-8"),
-    };
-    into_c_response(response)
+    }
 }
 
 /// Releases a string returned by [`fastconv_ffi_invoke`].
@@ -462,5 +629,40 @@ pub unsafe extern "C" fn fastconv_ffi_free_string(ptr: *mut c_char) {
     if !ptr.is_null() {
         // SAFETY: the caller guarantees `ptr` came from `fastconv_ffi_invoke`.
         drop(unsafe { CString::from_raw(ptr) });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::decode_modified_utf8;
+
+    #[test]
+    fn decodes_ascii_and_embedded_nul() {
+        assert_eq!(
+            decode_modified_utf8(b"{\"op\":1}").ok().as_deref(),
+            Some("{\"op\":1}")
+        );
+        assert_eq!(
+            decode_modified_utf8(&[b'a', 0xC0, 0x80, b'b'])
+                .ok()
+                .as_deref(),
+            Some("a\0b")
+        );
+    }
+
+    #[test]
+    fn decodes_cesu8_surrogate_pairs() {
+        // U+1F600 in CESU-8: ED A0 BD ED B8 80.
+        let bytes = [0xED, 0xA0, 0xBD, 0xED, 0xB8, 0x80];
+        assert_eq!(decode_modified_utf8(&bytes).ok().as_deref(), Some("😀"));
+    }
+
+    #[test]
+    fn rejects_lone_surrogates_overlong_and_four_byte_forms() {
+        assert!(decode_modified_utf8(&[0xED, 0xA0, 0xBD, b'x']).is_err());
+        assert!(decode_modified_utf8(&[0xED, 0xB8, 0x80]).is_err());
+        assert!(decode_modified_utf8(&[0xC0, 0x81]).is_err());
+        assert!(decode_modified_utf8(&[0xF0, 0x9F, 0x98, 0x80]).is_err());
+        assert!(decode_modified_utf8(&[0xE2, 0x82]).is_err());
     }
 }

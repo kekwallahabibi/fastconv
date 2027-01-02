@@ -147,6 +147,9 @@ impl Parser {
                     self.skip_ws();
                     self.expect(':')?;
                     let value = self.parse_value(depth.saturating_add(1))?;
+                    if fields.iter().any(|(existing, _)| existing == &key) {
+                        return Err(format!("duplicate object key '{key}'"));
+                    }
                     fields.push((key, value));
                     self.skip_ws();
                     match self.bump() {
@@ -324,8 +327,16 @@ impl Parser {
 
 /// Parses a complete JSON document; trailing content is rejected.
 pub(crate) fn parse(input: &str) -> Result<JsonValue, String> {
+    // The char count never exceeds the byte count; reserve with failure
+    // instead of infallibly inflating a capped 4 MiB request into a
+    // 16 MiB `Vec<char>` with no allocation check.
+    let mut chars = Vec::new();
+    chars
+        .try_reserve(input.len())
+        .map_err(|err| format!("request too large to parse: {err}"))?;
+    chars.extend(input.chars());
     let mut parser = Parser {
-        chars: input.chars().collect(),
+        chars,
         pos: 0,
         values: 0,
     };

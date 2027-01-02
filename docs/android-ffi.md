@@ -75,6 +75,9 @@ payload. Records, enums and the observer interface mirror the Rust types
 field for field; when a Rust record changes, update the Kotlin data class
 and the `bridge.rs` codec in the same commit.
 
+Unknown keys in a request object are ignored (forward compatibility for
+additive fields); duplicate keys are rejected on both parsers.
+
 `scripts/build-native.sh` verifies the layer instead of generating it
 (`--bindings-only` runs just that check):
 

@@ -814,6 +814,7 @@ internal class FastconvJsonParser(private val text: String) {
             val key = parseString()
             skipWhitespace()
             if (bump() != ':') fail("expected ':' at offset $pos")
+            if (fields.containsKey(key)) fail("duplicate object key '$key'")
             fields[key] = parseValue(depth + 1)
             skipWhitespace()
             when (bump()) {

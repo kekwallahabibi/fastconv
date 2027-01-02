@@ -32,8 +32,9 @@ class FastconvFfiBindingTest {
     fun `endpoint encoding keeps fd and display name`() {
         val json = encodeEndpointJson(FfiMediaEndpoint.Fd(7, "clip 😀.mp4"))
         assertTrue(json.isAscii())
-        val parsed = FastconvJsonParser(json).parseDocument()
-        assertEquals(parsed, FastconvJsonParser(json).parseDocument())
+        val parsed = FastconvJsonParser(json).parseDocument() as FastconvJson.Obj
+        assertEquals("7", (parsed.fields["fd"] as FastconvJson.Num).raw)
+        assertEquals("clip 😀.mp4", (parsed.fields["display_name"] as FastconvJson.Str).value)
         assertTrue(json.contains("\"fd\":7"))
         assertTrue(json.contains("\"kind\":\"fd\""))
     }
@@ -90,10 +91,15 @@ class FastconvFfiBindingTest {
         assertThrows(FfiException.Pipeline::class.java) {
             unwrapNativeResponse("{}")
         }
-        // Parsing succeeds; decoding the budget must reject the string field.
-        assertThrows(FfiException.Pipeline::class.java) {
-            decodeBudgetJson(unwrapNativeResponse("""{"result":{"max_scratch_bytes":"lots"}}"""))
+        // Decoding must reject the non-numeric budget field by name.
+        val badField = assertThrows(FfiException.Pipeline::class.java) {
+            decodeBudgetJson(
+                unwrapNativeResponse(
+                    """{"result":{"max_heavy_image_workers":2,"max_animation_workers":2,"max_cpu_video_file_workers":2,"max_scratch_bytes":"lots","max_decoded_video_frame_pool_bytes":134217728,"prefer_performance_cores":false}}"""" ,
+                ),
+            )
         }
+        assertTrue(badField.message?.contains("max_scratch_bytes") == true)
     }
 
     private fun String.isAscii(): Boolean = all { it.code < 0x80 }

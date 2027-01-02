@@ -36,6 +36,7 @@
 # The Kotlin JNI binding layer under `uniffi/` is maintained, committed
 # source (not generated output); only ignore hypothetical sibling output.
 /apps/android/app/src/main/java/uniffi/*
+/apps/android/app/src/main/java/uniffi/fastconv_ffi/*
 !/apps/android/app/src/main/java/uniffi/fastconv_ffi/
 !/apps/android/app/src/main/java/uniffi/fastconv_ffi/fastconv_ffi.kt
 /apps/android/gradle/wrapper/gradle-wrapper.jar

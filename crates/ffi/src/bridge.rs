@@ -666,6 +666,18 @@ fn run(op: &str, root: &JsonValue, observer: Observer) -> Result<String, FfiErro
 /// and reported as a pipeline error instead of unwinding across the FFI
 /// boundary.
 pub(crate) fn dispatch(request_json: &str, observer: Observer) -> String {
+    // Parse and op extraction run inside the catch too: a panic anywhere
+    // before or during `run` must surface as an error response, never
+    // unwind across the FFI boundary.
+    match catch_unwind(AssertUnwindSafe(|| dispatch_inner(request_json, observer))) {
+        Ok(response) => response,
+        Err(_) => error_json(&FfiError::Pipeline {
+            reason: "native operation panicked".to_owned(),
+        }),
+    }
+}
+
+fn dispatch_inner(request_json: &str, observer: Observer) -> String {
     if request_json.len() > MAX_REQUEST_BYTES {
         return error_json(&invalid(format!(
             "request exceeds the maximum size of {MAX_REQUEST_BYTES} bytes"
@@ -679,12 +691,9 @@ pub(crate) fn dispatch(request_json: &str, observer: Observer) -> String {
         Ok(op) => op,
         Err(err) => return error_json(&err),
     };
-    match catch_unwind(AssertUnwindSafe(|| run(&op, &root, observer))) {
-        Ok(Ok(result)) => format!("{{\"result\":{result}}}"),
-        Ok(Err(err)) => error_json(&err),
-        Err(_) => error_json(&FfiError::Pipeline {
-            reason: "native operation panicked".to_owned(),
-        }),
+    match run(&op, &root, observer) {
+        Ok(result) => format!("{{\"result\":{result}}}"),
+        Err(err) => error_json(&err),
     }
 }
 

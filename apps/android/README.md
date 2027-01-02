@@ -1,7 +1,7 @@
 # fastconv for Android
 
 Native Android front end for the [fastconv](../../docs/android-ffi.md) Rust media engine.
-The app is a thin Kotlin/Compose shell around the UniFFI bridge in
+The app is a thin Kotlin/Compose shell around the in-tree JNI bridge in
 [`crates/ffi`](../../crates/ffi).
 
 ## Architecture

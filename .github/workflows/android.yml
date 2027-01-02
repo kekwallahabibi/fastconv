@@ -65,7 +65,7 @@ jobs:
           file "$so" | tee /tmp/native.txt
           grep -q "ARM aarch64" /tmp/native.txt
           test -s apps/android/app/src/main/java/uniffi/fastconv_ffi/fastconv_ffi.kt
-          grep -q 'fun `convertImage`' apps/android/app/src/main/java/uniffi/fastconv_ffi/fastconv_ffi.kt
+          grep -q 'fun convertImage(' apps/android/app/src/main/java/uniffi/fastconv_ffi/fastconv_ffi.kt
 
       - name: Set up Java 17
         uses: actions/setup-java@v4

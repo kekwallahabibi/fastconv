@@ -187,12 +187,28 @@ verify_bindings() {
         echo "error: in-tree Kotlin binding layer missing at $BINDINGS_FILE" >&2
         exit 1
     }
-    grep -q 'external fun nativeDispatch' "$BINDINGS_FILE" || {
+    grep -q '^package uniffi\.fastconv_ffi$' "$BINDINGS_FILE" || {
+        echo "error: $BINDINGS_FILE lost its package declaration" >&2
+        exit 1
+    }
+    grep -q 'object NativeBridge' "$BINDINGS_FILE" || {
+        echo "error: $BINDINGS_FILE lacks the NativeBridge JNI holder" >&2
+        exit 1
+    }
+    grep -q 'external fun nativeDispatch(requestJson: String, observer: Any?): String' "$BINDINGS_FILE" || {
         echo "error: $BINDINGS_FILE lacks the nativeDispatch JNI entry point" >&2
         exit 1
     }
-    grep -q 'fun onProgress(completed: Long' "$BINDINGS_FILE" || {
+    grep -q 'fun onProgress(completed: Long, total: Long, hasTotal: Boolean)' "$BINDINGS_FILE" || {
         echo "error: $BINDINGS_FILE lacks the JNI observer adapter" >&2
+        exit 1
+    }
+    grep -q 'fun isCancelled(): Boolean' "$BINDINGS_FILE" || {
+        echo "error: $BINDINGS_FILE lacks the JNI observer cancellation adapter" >&2
+        exit 1
+    }
+    grep -q 'fun convertImage(' "$BINDINGS_FILE" || {
+        echo "error: $BINDINGS_FILE lacks the convertImage entry point" >&2
         exit 1
     }
     echo "==> verified in-tree Kotlin binding layer: $BINDINGS_FILE" >&2
@@ -272,7 +288,7 @@ else
     else
         build_abi "$ABI"
     fi
-    if ! "$SKIP_BINDINGS"; then
-        verify_bindings
-    fi
+    # `--skip-bindings` is accepted for compatibility but never skips this
+    # check: the binding layer is source, and verifying it is near-free.
+    verify_bindings
 fi
