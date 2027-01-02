@@ -3439,7 +3439,7 @@ mod tests {
     #[cfg(feature = "nvenc")]
     #[test]
     fn nvenc_bitrate_roundtrips_h264_and_hevc() -> Result<(), PipelineError> {
-        if cudarc::driver::CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let path = Path::new("nvenc-bitrate.mp4");
@@ -3521,7 +3521,7 @@ mod tests {
     fn roundtrips_nvenc_h264_and_hevc() -> Result<(), PipelineError> {
         // The encode itself probes CUDA device 0. Skip only that expected
         // no-device condition; a real device must still surface encode errors.
-        if cudarc::driver::CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let path = Path::new("nvenc-video.mp4");

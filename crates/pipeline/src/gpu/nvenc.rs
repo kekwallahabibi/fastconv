@@ -13,6 +13,9 @@ mod enabled {
     use std::thread;
     use std::time::Duration;
 
+    use crate::gpu::cuda_driver::{
+        CudaContext, CudaStream, DriverError, PinnedHostSlice, result, sys,
+    };
     use crate::gpu::nv_sdk::{
         Bitstream, Buffer, EncodeAPI, EncodePictureParams, Encoder, EncoderInitParams, Session,
         encode_api,
@@ -34,7 +37,6 @@ mod enabled {
     };
     use crate::observer::{ExecutionContext, ExecutionObserver, ProgressReporter};
     use crate::staging::StagingTarget;
-    use cudarc::driver::{CudaContext, CudaStream, HostSlice, PinnedHostSlice, result, sys};
     use fastconv_domain::{
         GpuBackend, HardwareBackend, ImageBatchItem, ImageBatchPlan, ImageConversionReport,
         ImageDimensions, ImageInputFormat, ImageQuality, StackFps, StackFrame, VideoCodec,
@@ -103,7 +105,7 @@ mod enabled {
 
     /// A fully decoded NV12 frame in a recyclable pinned host slot.
     struct FilledPinnedFrame {
-        pinned: PinnedHostSlice<u8>,
+        pinned: PinnedHostSlice,
         info: DecodedFrameInfo,
         pitch: u32,
     }
@@ -113,10 +115,10 @@ mod enabled {
     /// one NVENC streaming loop and one allocation strategy.
     struct FrameRing {
         ready_tx: SyncSender<FilledPinnedFrame>,
-        free_rx: Receiver<PinnedHostSlice<u8>>,
-        seed_free_tx: Option<SyncSender<PinnedHostSlice<u8>>>,
+        free_rx: Receiver<PinnedHostSlice>,
+        seed_free_tx: Option<SyncSender<PinnedHostSlice>>,
         geometry: Option<(u32, u32, usize, u32)>,
-        first_pinned: Option<PinnedHostSlice<u8>>,
+        first_pinned: Option<PinnedHostSlice>,
         cancelled: Arc<AtomicBool>,
         stopped_by_consumer: bool,
     }
@@ -124,8 +126,8 @@ mod enabled {
     impl FrameRing {
         fn new(
             ready_tx: SyncSender<FilledPinnedFrame>,
-            free_rx: Receiver<PinnedHostSlice<u8>>,
-            seed_free_tx: SyncSender<PinnedHostSlice<u8>>,
+            free_rx: Receiver<PinnedHostSlice>,
+            seed_free_tx: SyncSender<PinnedHostSlice>,
             cancelled: Arc<AtomicBool>,
         ) -> Self {
             Self {
@@ -229,11 +231,11 @@ mod enabled {
         }
     }
 
-    /// A synchronous `cuMemAlloc` device buffer owned by the NVENC ring.
+    /// A synchronous `cuMemAlloc_v2` device buffer owned by the NVENC ring.
     ///
-    /// NVENC refuses CUDA pointers from cudarc's async memory pools
-    /// (`NV_ENC_ERR_RESOURCE_REGISTER_FAILED`), so `CudaStream::alloc_zeros`
-    /// cannot be used here despite being safe.
+    /// NVENC refuses CUDA pointers from async memory pools
+    /// (`NV_ENC_ERR_RESOURCE_REGISTER_FAILED`), so synchronous allocation is
+    /// required here.
     struct DeviceBuffer {
         ptr: sys::CUdeviceptr,
         ctx: Arc<CudaContext>,
@@ -242,19 +244,15 @@ mod enabled {
     impl DeviceBuffer {
         #[allow(
             unsafe_code,
-            reason = "allocates and zero-initializes a CUDA device buffer via cudarc driver FFI"
+            reason = "allocates and zero-initializes a CUDA device buffer via the in-tree CUDA driver FFI"
         )]
         fn zeroed(
             ctx: &Arc<CudaContext>,
             stream: &CudaStream,
             len: usize,
         ) -> Result<Self, PipelineError> {
-            ctx.bind_to_thread().map_err(|err| {
-                video_error(format!(
-                    "failed to bind CUDA context for device buffer: {err}"
-                ))
-            })?;
-            let ptr = unsafe { result::malloc_sync(len) }.map_err(|err| {
+            // SAFETY: `buffer` takes ownership of `ptr` and frees it on Drop.
+            let ptr = unsafe { result::malloc_sync(ctx, len) }.map_err(|err| {
                 video_error(format!(
                     "failed to allocate CUDA device buffer ({len} bytes): {err}"
                 ))
@@ -263,9 +261,9 @@ mod enabled {
                 ptr,
                 ctx: Arc::clone(ctx),
             };
-            // SAFETY: `ptr` is a fresh `cuMemAlloc` allocation of `len` bytes.
+            // SAFETY: `ptr` is a fresh `cuMemAlloc_v2` allocation of `len` bytes.
             // On error, `buffer` is dropped and its `Drop` impl frees `ptr`.
-            if let Err(err) = unsafe { result::memset_d8_async(ptr, 0, len, stream.cu_stream()) } {
+            if let Err(err) = unsafe { result::memset_d8_async(ptr, 0, len, stream) } {
                 return Err(video_error(format!(
                     "failed to clear CUDA device buffer: {err}"
                 )));
@@ -281,40 +279,27 @@ mod enabled {
     impl Drop for DeviceBuffer {
         #[allow(
             unsafe_code,
-            reason = "releases the owned CUDA device allocation synchronously via free_sync"
+            reason = "releases the owned CUDA device allocation synchronously via cuMemFree_v2"
         )]
         fn drop(&mut self) {
-            // `free_sync` waits for queued work that referenced the allocation.
-            self.ctx.record_err(unsafe { result::free_sync(self.ptr) });
+            // SAFETY: `self.ptr` is uniquely owned and `cuMemFree_v2` waits for
+            // queued work that referenced the allocation.
+            self.ctx
+                .record_err(&unsafe { result::free_sync(&self.ctx, self.ptr) });
         }
     }
 
-    // `CudaContext::alloc_pinned` returns uninitialized page-locked write-combined memory;
-    // zero the whole slice before exposing it so padding bytes are deterministic.
-    #[allow(
-        unsafe_code,
-        reason = "allocates pinned host memory via cudarc and zeros it before creating a slice"
-    )]
+    // `alloc_zeroed_pinned` zeros page-locked write-combined memory through a
+    // raw pointer before exposing it so padding bytes are deterministic.
     fn alloc_zeroed_pinned(
         cuda_ctx: &Arc<CudaContext>,
         len: usize,
-    ) -> Result<PinnedHostSlice<u8>, PipelineError> {
-        // SAFETY: the caller frees this allocation through `PinnedHostSlice::drop`.
-        // `alloc_pinned` documents the memory as unset, so it must be initialized
-        // through a raw pointer before any `&mut [u8]` is created over it.
-        let mut slice = unsafe { cuda_ctx.alloc_pinned::<u8>(len) }.map_err(|err| {
+    ) -> Result<PinnedHostSlice, PipelineError> {
+        cuda_ctx.alloc_zeroed_pinned(len).map_err(|err| {
             video_error(format!(
                 "failed to allocate CUDA pinned buffer ({len} bytes): {err}"
             ))
-        })?;
-        // `as_mut_ptr` synchronizes the slice's event and yields the raw pointer.
-        // Writing all `len` bytes through it establishes the invariant required
-        // by every later `as_mut_slice()` call on this slot.
-        let ptr = slice
-            .as_mut_ptr()
-            .map_err(|err| video_error(format!("failed to access CUDA pinned buffer: {err}")))?;
-        unsafe { std::ptr::write_bytes(ptr, 0_u8, len) };
-        Ok(slice)
+        })
     }
 
     struct DecodedRgbaFrame {
@@ -2195,26 +2180,37 @@ mod enabled {
         }
     }
 
-    // Mirrors cudarc's own `memcpy_htod`: the pinned slot's event is awaited and
-    // re-recorded via `sync_guard`, so the decode thread cannot overwrite the
-    // buffer while the asynchronous copy is still in flight.
+    // Awaits and re-records the pinned slot's completion event inside
+    // `upload_to_device_async`, so the decode thread cannot overwrite or free
+    // the buffer while the asynchronous copy is still in flight.
     #[allow(
         unsafe_code,
-        reason = "queues an asynchronous CUDA host-to-device copy from pinned memory"
+        reason = "queues an asynchronous CUDA host-to-device copy from pinned memory into a live NVENC slot"
     )]
     fn dma_pinned_to_device(
         cuda_stream: &CudaStream,
-        pinned: &PinnedHostSlice<u8>,
+        pinned: &PinnedHostSlice,
         dev_ptr: sys::CUdeviceptr,
         dev_len: usize,
-    ) -> Result<(), PipelineError> {
-        let (host, sync_guard) = unsafe { pinned.stream_synced_slice(cuda_stream) };
-        if host.len() > dev_len {
-            return Err(video_error("NV12 frame exceeds CUDA device slot capacity"));
+    ) -> Result<(), (PipelineError, bool)> {
+        if pinned.len() > dev_len {
+            return Err((
+                video_error("NV12 frame exceeds CUDA device slot capacity"),
+                false,
+            ));
         }
-        let dma = unsafe { result::memcpy_htod_async(dev_ptr, host, cuda_stream.cu_stream()) };
-        drop(sync_guard);
-        dma.map_err(|err| video_error(format!("failed to upload NV12 frame to GPU: {err}")))
+        // SAFETY: `dev_ptr` is a live `dev_len`-byte NVENC slot owned by this
+        // stage on `cuda_stream`'s context.
+        unsafe { pinned.upload_to_device_async(cuda_stream, dev_ptr, dev_len) }.map_err(|err| {
+            // `UploadUnconfirmed` means an H2D DMA into the slot could not be
+            // proven finished; the caller must quarantine the whole stage
+            // (slab included) alongside the already-quarantined pinned buffer.
+            let unconfirmed = matches!(err, DriverError::UploadUnconfirmed { .. });
+            (
+                video_error(format!("failed to upload NV12 frame to GPU: {err}")),
+                unconfirmed,
+            )
+        })
     }
 
     /// Drains the bitstream slots whose output is *confirmed* signalled in
@@ -2368,7 +2364,7 @@ mod enabled {
         track_index: usize,
         first: FilledPinnedFrame,
         ready_rx: &Receiver<FilledPinnedFrame>,
-        free_tx: &SyncSender<PinnedHostSlice<u8>>,
+        free_tx: &SyncSender<PinnedHostSlice>,
         on_frame_encoded: &mut F,
     ) -> Result<Option<(EncodedVideoStream, u64)>, PipelineError>
     where
@@ -2481,6 +2477,7 @@ mod enabled {
         let mut next_frame = Some(first);
         let mut eos_flushed = false;
 
+        let mut upload_unconfirmed = false;
         let stage_result: Result<(), PipelineError> = (|| {
             while let Some(filled) = next_frame.take().or_else(|| ready_rx.recv().ok()) {
                 let in_slot = free_inputs.pop_front().ok_or_else(|| {
@@ -2490,7 +2487,15 @@ mod enabled {
                     video_error("NVENC bitstream ring exhausted while awaiting encoder output")
                 })?;
 
-                dma_pinned_to_device(&cuda_stream, &filled.pinned, slot_ptrs[in_slot], slot_bytes)?;
+                if let Err((err, unconfirmed)) = dma_pinned_to_device(
+                    &cuda_stream,
+                    &filled.pinned,
+                    slot_ptrs[in_slot],
+                    slot_bytes,
+                ) {
+                    upload_unconfirmed = unconfirmed;
+                    return Err(err);
+                }
                 if free_tx.send(filled.pinned).is_err() {
                     // The decode thread already exited; its error is surfaced after
                     // the join, and dropping the send error recycles this slot.
@@ -2558,15 +2563,16 @@ mod enabled {
             Ok(())
         })();
 
-        let mut quarantined = false;
+        let mut quarantined = upload_unconfirmed;
         if stage_result.is_err() {
-            quarantined = abort_pending_nvenc_work(
-                &session,
-                eos_flushed,
-                &mut bitstreams,
-                &mut ready_bitstreams,
-                &mut pending_bitstreams,
-            );
+            quarantined = quarantined
+                || abort_pending_nvenc_work(
+                    &session,
+                    eos_flushed,
+                    &mut bitstreams,
+                    &mut ready_bitstreams,
+                    &mut pending_bitstreams,
+                );
         }
         if quarantined {
             // WHY: EOS was never confirmed, so NVENC may still write into the
@@ -3176,7 +3182,7 @@ mod enabled {
 
         thread::scope(|scope| {
             let (ready_tx, ready_rx) = mpsc::sync_channel::<FilledPinnedFrame>(VIDEO_RING_SLOTS);
-            let (free_tx, free_rx) = mpsc::sync_channel::<PinnedHostSlice<u8>>(VIDEO_RING_SLOTS);
+            let (free_tx, free_rx) = mpsc::sync_channel::<PinnedHostSlice>(VIDEO_RING_SLOTS);
             let ring = FrameRing::new(ready_tx, free_rx, free_tx.clone(), Arc::clone(&cancelled));
 
             let decode_handle = thread::Builder::new()
@@ -4901,7 +4907,7 @@ mod tests {
     fn streaming_nvenc_encodes_av1_to_hevc_and_h264_roundtrip() -> Result<(), PipelineError> {
         // No CUDA device is an expected environment condition; a real device
         // must surface every encode or decode error.
-        if cudarc::driver::CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let path = Path::new("nvenc-streaming-test");
@@ -5001,7 +5007,7 @@ mod tests {
     /// of 4), not the coded picture width.
     #[test]
     fn streaming_nvenc_roundtrip_at_width_854() -> Result<(), PipelineError> {
-        if cudarc::driver::CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let path = Path::new("nvenc-streaming-width-854");
@@ -5044,7 +5050,7 @@ mod tests {
 
     #[test]
     fn streaming_nvenc_surfaces_decode_error_before_first_frame() {
-        if cudarc::driver::CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return;
         }
         let path = Path::new("nvenc-corrupt-first-packet");
@@ -5087,7 +5093,7 @@ mod tests {
     #[test]
     fn streaming_nvenc_propagates_progress_callback_error_without_deadlock()
     -> Result<(), PipelineError> {
-        if cudarc::driver::CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let path = Path::new("nvenc-streaming-error");
@@ -5143,7 +5149,7 @@ mod tests {
     #[test]
     fn streaming_nvenc_aborts_pending_lookahead_work_before_buffer_drop()
     -> Result<(), PipelineError> {
-        if cudarc::driver::CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let path = Path::new("nvenc-streaming-lookahead-abort");

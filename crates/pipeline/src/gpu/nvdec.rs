@@ -21,11 +21,11 @@ mod enabled {
     use std::sync::Arc;
     use std::sync::OnceLock;
 
+    use crate::gpu::cuda_driver::{CudaContext, CudaEvent, CudaStream, result, sys};
     use crate::gpu::nv_sdk::{
         CUDA_MEMCPY2D, CUDA_SUCCESS, CUcontext, CUdeviceptr, CUmemorytype, CUresult, CUstream,
         cu_result_name, cuviddec, nvcuvid,
     };
-    use cudarc::driver::{CudaContext, CudaEvent, CudaStream, sys};
     use fastconv_domain::VideoCodec;
 
     use crate::PipelineError;
@@ -64,7 +64,6 @@ mod enabled {
     type DestroyParserFn = unsafe extern "C" fn(nvcuvid::CUvideoparser) -> CuResult;
     type LockCreateFn = unsafe extern "C" fn(*mut cuviddec::CUvideoctxlock, CUcontext) -> CuResult;
     type LockDestroyFn = unsafe extern "C" fn(cuviddec::CUvideoctxlock) -> CuResult;
-    type Memcpy2DFn = unsafe extern "C" fn(*const CUDA_MEMCPY2D, CUstream) -> CuResult;
 
     fn nvdec_error(reason: impl Into<String>) -> PipelineError {
         PipelineError::DecodeFailed {
@@ -84,10 +83,9 @@ mod enabled {
         }
     }
 
-    /// All NVCUVID and CUDA driver entry points used by this module.
+    /// All NVCUVID entry points used by this module.
     struct CuvidApi {
         _library: Library,
-        _cuda: Library,
         get_caps: GetCapsFn,
         create_decoder: CreateDecoderFn,
         destroy_decoder: DestroyDecoderFn,
@@ -99,15 +97,14 @@ mod enabled {
         destroy_parser: DestroyParserFn,
         lock_create: LockCreateFn,
         lock_destroy: LockDestroyFn,
-        memcpy2d: Memcpy2DFn,
     }
 
     /// Resolves one exported symbol using its exact declared signature.
     // SAFETY: every caller names a function whose C ABI matches `T` as declared
-    // in nvcuvid.h / cuviddec.h / cuda_runtime_api.h.
+    // in nvcuvid.h / cuviddec.h.
     #[allow(
         unsafe_code,
-        reason = "resolves NVCUVID/CUDA C entry points via in-tree dynlib with declared signature T"
+        reason = "resolves NVCUVID C entry points via in-tree dynlib with declared signature T"
     )]
     fn symbol<T: Copy>(library: &Library, name: &str) -> Result<T, String> {
         // SAFETY: the caller declares `T` as the C signature of `name`.
@@ -121,17 +118,11 @@ mod enabled {
 
     impl CuvidApi {
         fn load() -> Result<Self, String> {
-            // Loading a system codec/driver library has no Rust safety
-            // contract; all resolved symbols are checked against SDK signatures.
-            let (library, cuda) = (
-                Library::new("libnvcuvid.so.1").or_else(|_| Library::new("libnvcuvid.so")),
-                Library::new("libcuda.so.1").or_else(|_| Library::new("libcuda.so")),
-            );
-            let library =
-                library.map_err(|err| format!("failed to load libnvcuvid.so.1: {err}"))?;
-            let cuda = cuda.map_err(|err| format!("failed to load libcuda.so.1: {err}"))?;
-            let memcpy2d = symbol::<Memcpy2DFn>(&cuda, "cuMemcpy2DAsync_v2")
-                .map_err(|err| format!("libcuda.so.1: {err}"))?;
+            // Loading a system codec library has no Rust safety contract; all
+            // resolved symbols are checked against SDK signatures.
+            let library = Library::new("libnvcuvid.so.1")
+                .or_else(|_| Library::new("libnvcuvid.so"))
+                .map_err(|err| format!("failed to load libnvcuvid.so.1: {err}"))?;
             Ok(Self {
                 get_caps: symbol(&library, "cuvidGetDecoderCaps")?,
                 create_decoder: symbol(&library, "cuvidCreateDecoder")?,
@@ -144,10 +135,8 @@ mod enabled {
                 destroy_parser: symbol(&library, "cuvidDestroyVideoParser")?,
                 lock_create: symbol(&library, "cuvidCtxLockCreate")?,
                 lock_destroy: symbol(&library, "cuvidCtxLockDestroy")?,
-                memcpy2d,
-                // Moved last: all symbol lookups above borrow `library` and `cuda`.
+                // Moved last: all symbol lookups above borrow `library`.
                 _library: library,
-                _cuda: cuda,
             })
         }
     }
@@ -194,7 +183,7 @@ mod enabled {
         let api = api()?;
         // NVCUVID reports CUDA_ERROR_INVALID_DEVICE until the CUDA driver is
         // initialised, even for a pure capability query.
-        cudarc::driver::result::init()
+        result::init()
             .map_err(|err| nvdec_error(format!("failed to initialise CUDA driver: {err}")))?;
         let mut caps = cuviddec::CUVIDDECODECAPS {
             eCodecType: codec,
@@ -470,7 +459,6 @@ mod enabled {
                     (src_chroma, dst_chroma, chroma_bytes, chroma_height),
                 ]
             };
-            let api = self.decoder.api;
             let mut copy_accepted = false;
             for (src, dst_ptr, width_bytes, height) in rects {
                 if width_bytes == 0 || height == 0 {
@@ -496,9 +484,10 @@ mod enabled {
                 };
                 // SAFETY: both rectangles stay inside their respective NV12
                 // allocations; the stream remains valid for the stage lifetime.
-                let status =
-                    unsafe { (api.memcpy2d)(&raw const copy, stream.cu_stream().cast::<c_void>()) };
-                if let Err(err) = cu_result(status, "cuMemcpy2DAsync (NVDEC -> NVENC) failed") {
+                let copy_res = unsafe { result::memcpy_2d_async(&copy, stream) }.map_err(|err| {
+                    nvdec_error(format!("cuMemcpy2DAsync (NVDEC -> NVENC) failed: {err}"))
+                });
+                if let Err(err) = copy_res {
                     if copy_accepted {
                         // The earlier copy is already queued on this stream. Drain
                         // it before the caller unmaps the NVDEC surface; the
@@ -1312,7 +1301,7 @@ mod tests {
     use std::num::NonZeroUsize;
     use std::path::Path;
 
-    use cudarc::driver::CudaContext;
+    use crate::gpu::cuda_driver::CudaContext;
     use fastconv_domain::video::VideoDecodePaths;
     use fastconv_domain::{
         AudioTrackAction, VideoCodec, VideoContainerFormat, VideoDecodeMode, VideoEncodeMode,
@@ -1389,8 +1378,16 @@ mod tests {
     #[test]
     fn nvdec_caps_check_covers_turing_codecs_and_depths() {
         // NVCUVID capability queries require a current CUDA context.
-        let Ok(_ctx) = CudaContext::new(0) else {
-            return;
+        let _ctx = match CudaContext::new(0) {
+            Ok(ctx) => ctx,
+            Err(err) if err.is_cuda_absent() => return,
+            Err(err) => {
+                assert!(
+                    err.is_cuda_absent(),
+                    "CUDA present but context failed: {err}"
+                );
+                return;
+            }
         };
         // 8-bit H.264/HEVC/VP9 must be supported on this RTX 2060; 10-bit
         // HEVC/VP9 must get an explicit answer (supported or hard rejection),
@@ -1421,8 +1418,16 @@ mod tests {
     #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn nvdec_decodes_h264_surfaces_with_preserved_timestamps() -> Result<(), PipelineError> {
-        let Ok(ctx) = CudaContext::new(0) else {
-            return Ok(());
+        let ctx = match CudaContext::new(0) {
+            Ok(ctx) => ctx,
+            Err(err) if err.is_cuda_absent() => return Ok(()),
+            Err(err) => {
+                assert!(
+                    err.is_cuda_absent(),
+                    "CUDA present but context failed: {err}"
+                );
+                return Ok(());
+            }
         };
         let stream = ctx.default_stream();
         let path = Path::new("nvdec-h264-surface-test");
@@ -1469,7 +1474,7 @@ mod tests {
     #[cfg(all(feature = "video-cpu-vp9-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn nvdec_to_nvenc_vp9_roundtrip_decodes_cleanly() -> Result<(), PipelineError> {
-        if CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let path = Path::new("nvdec-nvenc-vp9-test");
@@ -1501,7 +1506,7 @@ mod tests {
     #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn nvdec_to_nvenc_hevc_roundtrip_decodes_cleanly() -> Result<(), PipelineError> {
-        if CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let path = Path::new("nvdec-nvenc-hevc-test");
@@ -1572,7 +1577,7 @@ mod tests {
     #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn nvdec_to_nvenc_zero_copy_roundtrip_decodes_cleanly() -> Result<(), PipelineError> {
-        if CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let path = Path::new("nvdec-nvenc-zero-copy-test");
@@ -1675,7 +1680,7 @@ mod tests {
     #[cfg(all(feature = "video-cpu-h264-enc", feature = "video-cpu-h264-dec"))]
     #[test]
     fn nvdec_nvenc_temporal_zero_copy_drop_and_duplicate() -> Result<(), PipelineError> {
-        if CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let path = Path::new("nvdec-nvenc-temporal-zero-copy-test");
@@ -1761,7 +1766,7 @@ mod tests {
     #[cfg(feature = "video-cpu-h264-enc")]
     #[test]
     fn nvdec_temporal_plan_keeps_zero_copy_decode_mode() -> Result<(), PipelineError> {
-        if CudaContext::new(0).is_err() {
+        if !crate::gpu::cuda_driver::test_cuda_available() {
             return Ok(());
         }
         let dir = std::env::temp_dir().join(format!(
