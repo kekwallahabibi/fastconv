@@ -2805,17 +2805,31 @@ mod tests {
     }
 
     #[cfg(feature = "img-avif-dec")]
-    fn iso_iloc_v0(entries: &[(u16, u64, u64)]) -> Vec<u8> {
+    fn iso_iloc_v0_extents(entries: &[(u16, &[(u64, u64)])]) -> Vec<u8> {
         let mut body = vec![0x44, 0x00];
         body.extend_from_slice(&u16::try_from(entries.len()).unwrap_or(0).to_be_bytes());
-        for &(id, offset, len) in entries {
+        for &(id, extents) in entries {
             body.extend_from_slice(&id.to_be_bytes());
             body.extend_from_slice(&0_u16.to_be_bytes());
-            body.extend_from_slice(&1_u16.to_be_bytes());
-            body.extend_from_slice(&u32::try_from(offset).unwrap_or(0).to_be_bytes());
-            body.extend_from_slice(&u32::try_from(len).unwrap_or(0).to_be_bytes());
+            body.extend_from_slice(&u16::try_from(extents.len()).unwrap_or(0).to_be_bytes());
+            for &(offset, len) in extents {
+                body.extend_from_slice(&u32::try_from(offset).unwrap_or(0).to_be_bytes());
+                body.extend_from_slice(&u32::try_from(len).unwrap_or(0).to_be_bytes());
+            }
         }
         iso_full(*b"iloc", 0, 0, &body)
+    }
+
+    /// Contiguous extents covering one payload: a single extent normally, or
+    /// two halves when `multi` exercises the parser concatenation path.
+    #[cfg(feature = "img-avif-dec")]
+    fn split_payload_extents(offset: u64, len: u64, multi: bool) -> Vec<(u64, u64)> {
+        if multi && len > 1 {
+            let first = len / 2;
+            vec![(offset, first), (offset + first, len - first)]
+        } else {
+            vec![(offset, len)]
+        }
     }
 
     #[cfg(feature = "img-avif-dec")]
@@ -2874,6 +2888,29 @@ mod tests {
         alpha: &[u8],
         premultiplied: bool,
     ) -> Vec<u8> {
+        build_still_avif_with_alpha_impl(width, height, color, alpha, premultiplied, false)
+    }
+
+    #[cfg(feature = "img-avif-dec")]
+    fn build_still_avif_with_alpha_multi_extent(
+        width: u32,
+        height: u32,
+        color: &[u8],
+        alpha: &[u8],
+        premultiplied: bool,
+    ) -> Vec<u8> {
+        build_still_avif_with_alpha_impl(width, height, color, alpha, premultiplied, true)
+    }
+
+    #[cfg(feature = "img-avif-dec")]
+    fn build_still_avif_with_alpha_impl(
+        width: u32,
+        height: u32,
+        color: &[u8],
+        alpha: &[u8],
+        premultiplied: bool,
+        multi_extent: bool,
+    ) -> Vec<u8> {
         let mut ftyp_body = Vec::from(&b"avif"[..]);
         ftyp_body.extend_from_slice(&0_u32.to_be_bytes());
         ftyp_body.extend_from_slice(b"avif");
@@ -2926,14 +2963,19 @@ mod tests {
             ));
         }
         meta_prefix.extend_from_slice(&iso_full(*b"iref", 0, 0, &iref_body));
-        let probe_iloc = iso_iloc_v0(&[(1, 0, color.len() as u64), (2, 0, alpha.len() as u64)]);
+        let probe_color = split_payload_extents(0, color.len() as u64, multi_extent);
+        let probe_alpha = split_payload_extents(0, alpha.len() as u64, multi_extent);
+        let probe_iloc = iso_iloc_v0_extents(&[(1, &probe_color), (2, &probe_alpha)]);
         let mut probe_meta = meta_prefix.clone();
         probe_meta.extend_from_slice(&probe_iloc);
         let mdat_start = (ftyp.len() + iso_full(*b"meta", 0, 0, &probe_meta).len() + 8) as u64;
-        meta_prefix.extend_from_slice(&iso_iloc_v0(&[
-            (1, mdat_start, color.len() as u64),
-            (2, mdat_start + color.len() as u64, alpha.len() as u64),
-        ]));
+        let real_color = split_payload_extents(mdat_start, color.len() as u64, multi_extent);
+        let real_alpha = split_payload_extents(
+            mdat_start + color.len() as u64,
+            alpha.len() as u64,
+            multi_extent,
+        );
+        meta_prefix.extend_from_slice(&iso_iloc_v0_extents(&[(1, &real_color), (2, &real_alpha)]));
         let mut payload = color.to_vec();
         payload.extend_from_slice(alpha);
         let mut out = ftyp;
@@ -2943,7 +2985,6 @@ mod tests {
     }
 
     #[cfg(feature = "img-avif-dec")]
-    #[allow(clippy::too_many_lines)]
     fn build_grid_avif(
         rows: u8,
         cols: u8,
@@ -2952,6 +2993,53 @@ mod tests {
         color_tiles: &[Vec<u8>],
         alpha_tiles: Option<&[Vec<u8>]>,
         single_alpha: Option<&[u8]>,
+    ) -> Vec<u8> {
+        build_grid_avif_impl(
+            rows,
+            cols,
+            output_w,
+            output_h,
+            color_tiles,
+            alpha_tiles,
+            single_alpha,
+            false,
+        )
+    }
+
+    #[cfg(feature = "img-avif-dec")]
+    #[allow(clippy::too_many_arguments)]
+    fn build_grid_avif_multi_extent(
+        rows: u8,
+        cols: u8,
+        output_w: u16,
+        output_h: u16,
+        color_tiles: &[Vec<u8>],
+        alpha_tiles: Option<&[Vec<u8>]>,
+        single_alpha: Option<&[u8]>,
+    ) -> Vec<u8> {
+        build_grid_avif_impl(
+            rows,
+            cols,
+            output_w,
+            output_h,
+            color_tiles,
+            alpha_tiles,
+            single_alpha,
+            true,
+        )
+    }
+
+    #[cfg(feature = "img-avif-dec")]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn build_grid_avif_impl(
+        rows: u8,
+        cols: u8,
+        output_w: u16,
+        output_h: u16,
+        color_tiles: &[Vec<u8>],
+        alpha_tiles: Option<&[Vec<u8>]>,
+        single_alpha: Option<&[u8]>,
+        multi_extent: bool,
     ) -> Vec<u8> {
         let mut ftyp_body = Vec::from(&b"avif"[..]);
         ftyp_body.extend_from_slice(&0_u32.to_be_bytes());
@@ -3054,22 +3142,36 @@ mod tests {
         }
         meta_prefix.extend_from_slice(&iso_full(*b"iref", 0, 0, &iref_body));
 
-        let probe_entries: Vec<(u16, u64, u64)> = items
+        let probe_extents: Vec<Vec<(u64, u64)>> = items
             .iter()
-            .map(|(id, _, _, bytes)| (*id, 0, bytes.len() as u64))
+            .map(|(_, _, _, bytes)| split_payload_extents(0, bytes.len() as u64, multi_extent))
+            .collect();
+        let probe_entries: Vec<(u16, &[(u64, u64)])> = items
+            .iter()
+            .zip(&probe_extents)
+            .map(|((id, _, _, _), extents)| (*id, extents.as_slice()))
             .collect();
         let mut probe_meta = meta_prefix.clone();
-        probe_meta.extend_from_slice(&iso_iloc_v0(&probe_entries));
+        probe_meta.extend_from_slice(&iso_iloc_v0_extents(&probe_entries));
         let mdat_start = (ftyp.len() + iso_full(*b"meta", 0, 0, &probe_meta).len() + 8) as u64;
         let mut cursor = mdat_start;
-        let mut entries = Vec::with_capacity(items.len());
+        let mut real_extents: Vec<Vec<(u64, u64)>> = Vec::with_capacity(items.len());
         let mut mdat_payload = Vec::new();
-        for (id, _, _, bytes) in &items {
-            entries.push((*id, cursor, bytes.len() as u64));
+        for (_, _, _, bytes) in &items {
+            real_extents.push(split_payload_extents(
+                cursor,
+                bytes.len() as u64,
+                multi_extent,
+            ));
             cursor += bytes.len() as u64;
             mdat_payload.extend_from_slice(bytes);
         }
-        meta_prefix.extend_from_slice(&iso_iloc_v0(&entries));
+        let entries: Vec<(u16, &[(u64, u64)])> = items
+            .iter()
+            .zip(&real_extents)
+            .map(|((id, _, _, _), extents)| (*id, extents.as_slice()))
+            .collect();
+        meta_prefix.extend_from_slice(&iso_iloc_v0_extents(&entries));
         let mut out = ftyp;
         out.extend_from_slice(&iso_full(*b"meta", 0, 0, &meta_prefix));
         out.extend_from_slice(&iso_box(*b"mdat", &mdat_payload));
@@ -3273,7 +3375,10 @@ mod tests {
         let c1 = encode_solid_av1(16, 16, [20, 200, 20], false)?;
         let a0 = encode_solid_av1(16, 16, [128, 0, 0], true)?;
         let a1 = encode_solid_av1(16, 16, [255, 0, 0], true)?;
-        let mut grid = build_grid_avif(1, 2, 32, 16, &[c0, c1], Some(&[a0, a1]), None);
+        // Multi-extent payloads (color, alpha, and every grid tile split in
+        // two) so the tight limit also exercises the concatenation accounting
+        // in `next_with_live` / `primary_data_with_live`, not just borrowing.
+        let mut grid = build_grid_avif_multi_extent(1, 2, 32, 16, &[c0, c1], Some(&[a0, a1]), None);
         // Append a 4 MiB `free` box so the source dominates the real working set:
         // counting source bytes twice or three times would exceed 1.5x file size.
         grid.extend_from_slice(&iso_box(*b"free", &vec![0_u8; 4 * 1024 * 1024]));
@@ -3293,7 +3398,7 @@ mod tests {
 
         let color = encode_solid_av1(16, 16, [180, 90, 40], false)?;
         let alpha = encode_solid_av1(16, 16, [200, 0, 0], true)?;
-        let mut single = build_still_avif_with_alpha(16, 16, &color, &alpha, false);
+        let mut single = build_still_avif_with_alpha_multi_extent(16, 16, &color, &alpha, false);
         single.extend_from_slice(&iso_box(*b"free", &vec![0_u8; 4 * 1024 * 1024]));
         let single_limit = (single.len() as u64) + 2 * 1024 * 1024;
         assert!(single_limit < (single.len() as u64) * 2);
